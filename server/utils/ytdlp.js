@@ -334,25 +334,80 @@ function normalizeSingleEntry(entry, fallbackPlatform) {
   // =========================================================================
   // YOUTUBE SMART LOSSLESS AUDIO+VIDEO MUXING (Fixes silent YouTube HD/Shorts!)
   // YouTube separates >360p streams into video-only + audio-only DASH tracks.
-  // We pair each resolution with the best compatible audio track via instant
-  // on-the-fly `ffmpeg -c copy` streaming (0 disk writes, full HD + full sound!).
+  // We pair each resolution with the ORIGINAL (non-dubbed!) compatible audio
+  // track via instant on-the-fly `ffmpeg -c copy` streaming (0 disk writes).
   // =========================================================================
+  const isDubbedAudioTrack = (a) => {
+    const note = `${a.format_note || ''} ${a.format || ''}`.toLowerCase();
+    return (
+      note.includes('dubbed') ||
+      note.includes('auto-dub') ||
+      note.includes('auto dub') ||
+      note.includes('descriptive') ||
+      note.includes('audio description') ||
+      note.includes('مدبلج') ||
+      note.includes('دبلجة')
+    );
+  };
+
+  const scoreOriginalAudio = (a) => {
+    const note = `${a.format_note || ''} ${a.format || ''}`.toLowerCase();
+    let score = 0;
+
+    // 1. Heavily reject dubbed / auto-dubbed / descriptive tracks
+    if (isDubbedAudioTrack(a)) score -= 1_000_000;
+
+    // 2. Strongly prefer explicitly marked ORIGINAL audio tracks
+    if (note.includes('original') || note.includes('الأصلي') || note.includes('اصلي')) {
+      score += 500_000;
+    }
+
+    // 3. yt-dlp assigns language_preference = 10 to original audio, 5 to default, -10 to dubbed
+    const lp = typeof a.language_preference === 'number' ? a.language_preference : -1;
+    score += lp * 25_000;
+
+    // 4. Match video's declared language if available
+    const entryLang = String(entry.language || '').toLowerCase().split('-')[0];
+    const trackLang = String(a.language || '').toLowerCase().split('-')[0];
+    if (entryLang && trackLang && entryLang === trackLang) {
+      score += 100_000;
+    }
+
+    // 5. Prefer default track when not dubbed
+    if (note.includes('default') && !isDubbedAudioTrack(a)) {
+      score += 40_000;
+    }
+
+    // 6. Avoid DRC (dynamic range compressed) tracks when normal track exists
+    if (!String(a.format_id || '').includes('drc')) {
+      score += 10_000;
+    }
+
+    // 7. Prefer stereo (<= 2 channels) for universal browser/device playback
+    if ((a.audio_channels || 2) <= 2) {
+      score += 5_000;
+    }
+
+    // 8. Prefer higher bitrate within the same original audio track
+    score += Number(a.abr || a.tbr || 0);
+    return score;
+  };
+
   if (isYouTube && enableYoutubeMux && rawAudioOnly.length > 0) {
-    // Pick best stereo M4A (AAC mp4a, e.g. itag 140) and best WebM (Opus, e.g. itag 251)
-    const m4aAudios = rawAudioOnly
-      .filter(
-        (a) =>
-          (a.ext === 'm4a' || String(a.acodec).startsWith('mp4a')) &&
-          !String(a.format_id).includes('drc') &&
-          (a.audio_channels || 2) <= 2
-      )
-      .sort((a, b) => (b.abr || b.tbr || 0) - (a.abr || a.tbr || 0));
+    const nonDubbedAudios = rawAudioOnly.filter((a) => !isDubbedAudioTrack(a));
+    const audioPool = nonDubbedAudios.length > 0 ? nonDubbedAudios : rawAudioOnly;
 
-    const webmAudios = rawAudioOnly
-      .filter((a) => (a.ext === 'webm' || String(a.acodec).includes('opus')) && !String(a.format_id).includes('drc'))
-      .sort((a, b) => (b.abr || b.tbr || 0) - (a.abr || a.tbr || 0));
+    // Pick best ORIGINAL stereo M4A (AAC mp4a, e.g. itag 140) and best ORIGINAL WebM (Opus, e.g. itag 251)
+    const m4aAudios = audioPool
+      .filter((a) => a.ext === 'm4a' || String(a.acodec).startsWith('mp4a'))
+      .sort((a, b) => scoreOriginalAudio(b) - scoreOriginalAudio(a));
 
-    const bestM4a = m4aAudios[0] || rawAudioOnly.find((a) => a.ext === 'm4a') || rawAudioOnly[0];
+    const webmAudios = audioPool
+      .filter((a) => a.ext === 'webm' || String(a.acodec).includes('opus'))
+      .sort((a, b) => scoreOriginalAudio(b) - scoreOriginalAudio(a));
+
+    const allSorted = [...audioPool].sort((a, b) => scoreOriginalAudio(b) - scoreOriginalAudio(a));
+    const bestM4a = m4aAudios[0] || allSorted[0];
     const bestWebm = webmAudios[0] || bestM4a;
 
     // Group video-only streams by resolution tier (1080p, 720p, 480p, 1440p, 2160p, etc.)
@@ -409,20 +464,25 @@ function normalizeSingleEntry(entry, fallbackPlatform) {
         isProgressive: true,
         isManifest: false,
         tbr: (v.tbr || 0) + (chosenAudio.tbr || 0),
-        label: `${resBadge} (${outExt.toUpperCase()} • فيديو + صوت كامل)`,
+        label: `${resBadge} (${outExt.toUpperCase()} • فيديو + صوت أصلي)`,
       });
     }
 
-    // Wrap existing progressive YouTube formats (like 360p itag 18) & top clean Audio formats with stream tokens
-    // so they ALSO work reliably on a Coolify VPS without YouTube IP-mismatch 403 errors!
+    // Wrap existing progressive YouTube formats (like 360p itag 18) & top clean ORIGINAL Audio formats with stream tokens
+    // Skip dubbed audio-only tracks and silent raw video-only tracks!
     const wrappedExisting = [];
     for (const c of candidates) {
       if (c.hasVideo && !c.hasAudio && muxedFormats.length > 0) {
-        // Skip silent raw video-only tracks since we now provide full Video+Audio HD tracks!
         continue;
       }
-      if (!c.hasVideo && c.hasAudio && String(c.id).includes('drc')) {
-        continue;
+      if (!c.hasVideo && c.hasAudio) {
+        if (String(c.id).includes('drc')) continue;
+        // Skip dubbed audio-only tracks from the dropdown when original audio exists
+        if (isDubbedAudioTrack({ format_note: c.label, format: c.label })) continue;
+        if (nonDubbedAudios.length > 0) {
+          const rawMatch = rawAudioOnly.find((r) => String(r.format_id) === String(c.id));
+          if (rawMatch && isDubbedAudioTrack(rawMatch)) continue;
+        }
       }
       const token = registerMuxToken({
         videoUrl: c.url,

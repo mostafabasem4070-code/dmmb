@@ -1,5 +1,6 @@
 import { extractFacebookStories } from './facebookStories.js';
 import { getCookieHeaderForDomain } from '../utils/cookies.js';
+import { logError, logWarn } from '../utils/logger.js';
 import { extractWithYtDlp } from '../utils/ytdlp.js';
 
 const DESKTOP_UA =
@@ -146,6 +147,54 @@ async function queryIgRelayHdProfile(username, pk, lsd, csrf, cookieStr) {
   return await res.json();
 }
 
+/**
+ * Detects Instagram's generic grey anonymous placeholder avatar (`anonymous_profile_pic`)
+ * so we NEVER display it as a user's real profile picture!
+ */
+function isAnonymousOrInvalidIgAvatar(url) {
+  if (!url || typeof url !== 'string') return true;
+  if (!url.startsWith('http')) return true;
+  const lower = url.toLowerCase();
+  if (
+    lower.includes('yw5vbnltb3vzx3byb2zpbgvfcglj') || // base64("anonymous_profile_pic")
+    lower.includes('anonymous_profile_pic') ||
+    lower.includes('573323465_1219825463302212') ||
+    lower.includes('static.cdninstagram.com/rsrc.php') ||
+    lower.includes('instagram_icon')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Estimates whether an Instagram avatar URL is true HD (1080p) vs thumbnail (150p / 320p)
+ */
+function detectIgAvatarResolution(url) {
+  if (!url) return { width: 150, height: 150, isTrueHd: false };
+  if (url.includes('s150x150') || url.includes('150x150')) {
+    return { width: 150, height: 150, isTrueHd: false };
+  }
+  if (url.includes('s320x320') || url.includes('320x320')) {
+    return { width: 320, height: 320, isTrueHd: false };
+  }
+  try {
+    const u = new URL(url);
+    const efg = u.searchParams.get('efg');
+    if (efg) {
+      const decoded = Buffer.from(decodeURIComponent(efg), 'base64').toString('utf8');
+      const m = decoded.match(/profile_pic\.www\.(\d+)/i);
+      if (m?.[1]) {
+        const size = Number(m[1]);
+        return { width: size, height: size, isTrueHd: size >= 640 };
+      }
+    }
+  } catch {
+    // Ignore efg parse failure
+  }
+  return { width: 1080, height: 1080, isTrueHd: true };
+}
+
 /** Reads a balanced JSON object that starts at the first "{" at/after `from`. */
 function readJsonObjectFrom(str, from) {
   const start = str.indexOf('{', from);
@@ -196,7 +245,18 @@ export async function extractInstagramProfilePicture(targetUrl) {
   let bio = '';
   let isPrivate = false;
   let userId = null;
-  const diag = { pageStatus: 0, loginWall: false, apiStatus: 0 };
+  const diag = {
+    username,
+    pageStatus: 0,
+    loginWall: false,
+    apiStatus: 0,
+    hasUserId: false,
+    hasLsd: false,
+    gqlStatus: null,
+    hasSessionCookie: Boolean(savedCookies),
+    rejectedPlaceholder: false,
+    htmlSnippet: null,
+  };
 
   // Step 1: Load the profile document (numeric pk, LSD token, CSRF cookie, preloaded user JSON)
   let html = '';
@@ -241,16 +301,22 @@ export async function extractInstagramProfilePicture(targetUrl) {
         const uData = readJsonObjectFrom(html, xigIdx + '"xig_user_by_username":'.length);
         if (uData) {
           userId = uData.pk || userId;
-          stdPicUrl = uData.profile_pic_url || stdPicUrl;
+          if (!isAnonymousOrInvalidIgAvatar(uData.profile_pic_url)) {
+            stdPicUrl = uData.profile_pic_url;
+          } else if (uData.profile_pic_url) {
+            diag.rejectedPlaceholder = true;
+          }
           fullName = uData.full_name || fullName;
           bio = uData.biography || bio;
           isPrivate = Boolean(uData.is_private);
         }
       }
       if (html.includes('"is_private":true')) isPrivate = true;
+      diag.hasUserId = Boolean(userId);
+      diag.hasLsd = Boolean(lsd);
       if (userId) break;
-    } catch {
-      // try next variant
+    } catch (err) {
+      diag.pageError = err.message;
     }
   }
 
@@ -276,15 +342,15 @@ export async function extractInstagramProfilePicture(targetUrl) {
         const u = (await apiRes.json())?.data?.user;
         if (u) {
           userId = u.id || userId;
-          stdPicUrl = u.profile_pic_url || stdPicUrl;
-          hdPicUrl = u.profile_pic_url_hd || hdPicUrl;
+          if (!isAnonymousOrInvalidIgAvatar(u.profile_pic_url)) stdPicUrl = u.profile_pic_url;
+          if (!isAnonymousOrInvalidIgAvatar(u.profile_pic_url_hd)) hdPicUrl = u.profile_pic_url_hd;
           fullName = u.full_name || fullName;
           bio = u.biography || bio;
           isPrivate = Boolean(u.is_private);
         }
       }
-    } catch {
-      // continue
+    } catch (err) {
+      diag.apiError = err.message;
     }
   }
 
@@ -302,25 +368,32 @@ export async function extractInstagramProfilePicture(targetUrl) {
         gqlJson = await queryIgRelayHdProfile(username, userId, lsd, csrf, mergedCookies);
       }
 
+      diag.gqlStatus = gqlJson?.data?.user ? 'ok' : (gqlJson?.errors?.[0]?.message || 'empty');
       const gqlUser = gqlJson?.data?.user;
       if (gqlUser) {
         const bestHd =
           gqlUser.hd_profile_pic_url_info?.url ||
           gqlUser.hd_profile_pic_versions?.slice(-1)?.[0]?.url ||
           gqlUser.profile_pic_url;
-        if (bestHd) hdPicUrl = bestHd;
-        if (gqlUser.profile_pic_url && !stdPicUrl) stdPicUrl = gqlUser.profile_pic_url;
+        if (bestHd && !isAnonymousOrInvalidIgAvatar(bestHd)) {
+          hdPicUrl = bestHd;
+        } else if (bestHd) {
+          diag.rejectedPlaceholder = true;
+        }
+        if (gqlUser.profile_pic_url && !stdPicUrl && !isAnonymousOrInvalidIgAvatar(gqlUser.profile_pic_url)) {
+          stdPicUrl = gqlUser.profile_pic_url;
+        }
         if (gqlUser.full_name) fullName = gqlUser.full_name;
         if (gqlUser.biography) bio = gqlUser.biography;
         if (typeof gqlUser.is_private === 'boolean') isPrivate = gqlUser.is_private;
       }
-    } catch {
-      // Fallback to mobile info endpoint or HTML fallback
+    } catch (err) {
+      diag.gqlStatus = err.message;
     }
   }
 
   // Step 3: authenticated mobile API (uncompressed HD) when a real session exists
-  if (userId && savedCookies) {
+  if (!hdPicUrl && userId && savedCookies) {
     try {
       const infoRes = await fetch(`https://i.instagram.com/api/v1/users/${userId}/info/`, {
         headers: {
@@ -331,38 +404,62 @@ export async function extractInstagramProfilePicture(targetUrl) {
         },
         signal: AbortSignal.timeout(10000),
       });
+      diag.mobileApiStatus = infoRes.status;
       if (infoRes.ok) {
         const infoJson = await infoRes.json();
         const bestHd =
           infoJson?.user?.hd_profile_pic_url_info?.url ||
           infoJson?.user?.hd_profile_pic_versions?.slice(-1)?.[0]?.url;
-        if (bestHd) hdPicUrl = bestHd;
+        if (bestHd && !isAnonymousOrInvalidIgAvatar(bestHd)) hdPicUrl = bestHd;
       }
-    } catch {
-      // Ignore
+    } catch (err) {
+      diag.mobileApiError = err.message;
     }
   }
 
-  // Step 4: last resort - whatever the page exposes (og:image / profile_pic_url)
+  // Step 4: last resort - valid non-placeholder og:image / profile_pic_url
   if (!hdPicUrl && html) {
     const hdMatch =
       html.match(/"hd_profile_pic_url_info"\s*:\s*\{\s*"url"\s*:\s*"([^"]+)"/) ||
       html.match(/"profile_pic_url_hd"\s*:\s*"([^"]+)"/);
     const ogImg = html.match(/<meta\s+property="og:image"\s+content="([^"]+)"/i);
 
-    if (hdMatch?.[1]) {
-      hdPicUrl = unescapeHtmlAndJson(hdMatch[1]);
-    } else if (stdPicUrl) {
-      hdPicUrl = stdPicUrl;
-    } else if (ogImg?.[1]) {
-      hdPicUrl = unescapeHtmlAndJson(ogImg[1]);
+    const candidates = [
+      hdMatch?.[1] ? unescapeHtmlAndJson(hdMatch[1]) : null,
+      stdPicUrl,
+      ogImg?.[1] ? unescapeHtmlAndJson(ogImg[1]) : null,
+    ].filter(Boolean);
+
+    for (const c of candidates) {
+      if (!isAnonymousOrInvalidIgAvatar(c)) {
+        hdPicUrl = c;
+        break;
+      } else {
+        diag.rejectedPlaceholder = true;
+      }
     }
   }
 
   if (!hdPicUrl) {
+    diag.htmlLength = html?.length || 0;
+    logError('instagram_profile', `Failed to extract real avatar for @${username}`, {
+      url: targetUrl,
+      mode: 'profile',
+      platform: 'instagram',
+      statusCode: diag.pageStatus || 502,
+      details: diag,
+    });
+
+    if (diag.rejectedPlaceholder) {
+      throw new Error(
+        savedCookies
+          ? 'أرجع انستجرام صورة مجهولة افتراضية بدلاً من صورة الحساب الحقيقية (قد تكون الجلسة منتهية). حدّث كوكيز انستجرام من لوحة /admin.'
+          : 'انستجرام يخفي الصورة الحقيقية عن عنوان IP السيرفر ويرسل صورة رمادية افتراضية. الحل: أضف كوكيز حساب انستجرام مسجَّل الدخول (تحتوي sessionid) من لوحة الإدارة /admin.'
+      );
+    }
     if (diag.loginWall || [401, 403, 429].includes(diag.pageStatus) || (diag.pageStatus === 200 && !html)) {
       throw new Error(
-        'انستجرام يرفض الطلبات القادمة من عنوان IP السيرفر (سيرفرات الاستضافة غالباً محجوبة). الحل: أضف كوكيز حساب انستجرام مسجَّل الدخول (تحتوي sessionid) من زر (إعدادات السيرفر).'
+        'انستجرام يرفض الطلبات القادمة من عنوان IP السيرفر (سيرفرات الاستضافة غالباً محجوبة). الحل: أضف كوكيز حساب انستجرام مسجَّل الدخول (تحتوي sessionid) من لوحة الإدارة /admin.'
       );
     }
     if (diag.pageStatus === 404 || (diag.pageStatus === 200 && html && lsd && !userId)) {
@@ -370,27 +467,35 @@ export async function extractInstagramProfilePicture(targetUrl) {
     }
     throw new Error(
       savedCookies
-        ? 'تعذر قراءة صورة هذا الحساب حالياً. قد تكون جلسة انستجرام المحفوظة منتهية، حدّث الكوكيز من (إعدادات السيرفر).'
-        : 'تعذر قراءة صفحة هذا الحساب من السيرفر (قد يكون IP السيرفر محجوباً). أضف كوكيز حساب انستجرام مسجَّل الدخول (sessionid) من (إعدادات السيرفر).'
+        ? 'تعذر قراءة صورة هذا الحساب حالياً. قد تكون جلسة انستجرام المحفوظة منتهية، حدّث الكوكيز من لوحة /admin.'
+        : 'تعذر قراءة صفحة هذا الحساب من السيرفر (قد يكون IP السيرفر محجوباً). أضف كوكيز حساب انستجرام مسجَّل الدخول (sessionid) من لوحة /admin.'
     );
   }
 
-  const isTrueHd = !hdPicUrl.includes('s150x150') && !hdPicUrl.includes('s320x320');
+  const resInfo = detectIgAvatarResolution(hdPicUrl);
+  if (!resInfo.isTrueHd) {
+    logWarn('instagram_profile', `Only low-res (${resInfo.width}x${resInfo.height}) avatar retrieved for @${username}`, {
+      url: targetUrl,
+      mode: 'profile',
+      platform: 'instagram',
+      details: diag,
+    });
+  }
 
   const formats = [
     {
       id: 'ig_avatar_hd',
       url: hdPicUrl,
       ext: 'jpg',
-      height: isTrueHd ? 1080 : 320,
-      width: isTrueHd ? 1080 : 320,
+      height: resInfo.height,
+      width: resInfo.width,
       filesize: null,
       hasVideo: false,
       hasAudio: false,
       isProgressive: true,
-      label: isTrueHd
-        ? 'صورة البروفايل الأصلية كاملة الدقة (1080×1080 Full HD)'
-        : 'صورة البروفايل المتاحة (SD)',
+      label: resInfo.isTrueHd
+        ? `صورة البروفايل الأصلية كاملة الدقة (${resInfo.width}×${resInfo.height} Full HD)`
+        : `صورة البروفايل المتاحة (${resInfo.width}×${resInfo.height})`,
     },
   ];
 

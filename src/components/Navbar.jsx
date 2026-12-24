@@ -1,7 +1,7 @@
 import React from 'react';
-import { Moon, Sun, Settings, Zap, ShieldCheck } from 'lucide-react';
+import { Moon, Sun, Zap, ShieldCheck } from 'lucide-react';
 
-export default function Navbar({ darkMode, setDarkMode, onOpenSettings, cookiesActive }) {
+export default function Navbar({ darkMode, setDarkMode }) {
   return (
     <header className="sticky top-0 z-40 border-b border-slate-200/80 dark:border-slate-800/80 bg-white/75 dark:bg-[#090d16]/75 backdrop-blur-xl">
       <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
@@ -28,22 +28,6 @@ export default function Navbar({ darkMode, setDarkMode, onOpenSettings, cookiesA
 
         {/* Actions */}
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            title="إعدادات السيرفر والكوكيز"
-            className="relative inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-900/80 text-slate-700 dark:text-slate-300 hover:border-indigo-500/40 hover:text-indigo-600 dark:hover:text-indigo-400 transition-all cursor-pointer"
-          >
-            <Settings className="w-4 h-4" />
-            <span className="hidden sm:inline">إعدادات السيرفر</span>
-            {cookiesActive && (
-              <span
-                className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"
-                title="جلسات الاستوري المجهول مفعلة"
-              />
-            )}
-          </button>
-
           <button
             type="button"
             onClick={() => setDarkMode(!darkMode)}

@@ -17,7 +17,7 @@ import {
 import Navbar from './components/Navbar.jsx';
 import ResultCard from './components/ResultCard.jsx';
 import MediaModal from './components/MediaModal.jsx';
-import CookieModal from './components/CookieModal.jsx';
+import AdminPage from './components/AdminPage.jsx';
 
 const TABS = [
   {
@@ -77,8 +77,8 @@ export default function App() {
   const [error, setError] = useState('');
   const [result, setResult] = useState(null);
   const [previewModal, setPreviewModal] = useState(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [cookieStatus, setCookieStatus] = useState({ active: false, domains: [] });
+  const isAdminRoute =
+    typeof window !== 'undefined' && window.location.pathname.startsWith('/admin');
 
   useEffect(() => {
     const root = document.documentElement;
@@ -91,21 +91,9 @@ export default function App() {
     }
   }, [darkMode]);
 
-  const fetchCookieStatus = async () => {
-    try {
-      const res = await fetch('/api/admin/cookies');
-      if (res.ok) {
-        const data = await res.json();
-        setCookieStatus(data);
-      }
-    } catch {
-      // Ignore on offline boot
-    }
-  };
-
-  useEffect(() => {
-    fetchCookieStatus();
-  }, []);
+  if (isAdminRoute) {
+    return <AdminPage darkMode={darkMode} setDarkMode={setDarkMode} />;
+  }
 
   const currentTabObj = TABS.find((t) => t.id === activeTab) || TABS[0];
 
@@ -158,12 +146,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col hero-glow">
-      <Navbar
-        darkMode={darkMode}
-        setDarkMode={setDarkMode}
-        onOpenSettings={() => setSettingsOpen(true)}
-        cookiesActive={cookieStatus.active}
-      />
+      <Navbar darkMode={darkMode} setDarkMode={setDarkMode} />
 
       <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 pt-10 pb-20">
         {/* Hero Heading */}
@@ -423,12 +406,6 @@ export default function App() {
 
       {/* Modals */}
       <MediaModal modalItem={previewModal} onClose={() => setPreviewModal(null)} />
-      <CookieModal
-        isOpen={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        cookieStatus={cookieStatus}
-        onRefreshStatus={fetchCookieStatus}
-      />
     </div>
   );
 }

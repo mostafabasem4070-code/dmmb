@@ -8,7 +8,17 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { extractMediaRouter } from './extractors/index.js';
+import {
+  createAdminSession,
+  extractBearerToken,
+  isPasswordConfigured,
+  isValidAdminToken,
+  requireAdminAuth,
+  revokeAdminToken,
+  verifyAdminPassword,
+} from './utils/adminAuth.js';
 import { getCookiesStatus, saveCookiesContent } from './utils/cookies.js';
+import { clearLogs, getLogs, logError, logInfo, logWarn } from './utils/logger.js';
 import { resolveFfmpegBinary, streamYoutubeMux } from './utils/muxer.js';
 import { validatePublicUrl } from './utils/platform.js';
 import {
@@ -24,6 +34,7 @@ const DIST_DIR = path.resolve(__dirname, '..', 'dist');
 
 const app = express();
 const PORT = Number(process.env.PORT || 3001);
+let cachedFfmpegPath = null;
 
 // Trust reverse proxy (Traefik / Caddy inside Coolify)
 app.set('trust proxy', 1);
@@ -49,6 +60,17 @@ const apiLimiter = rateLimit({
   },
 });
 
+const adminLoginLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    ok: false,
+    error: 'تم تجاوز عدد محاولات تسجيل الدخول. يرجى الانتظار بضع دقائق.',
+  },
+});
+
 // Healthcheck endpoint for Coolify & Docker
 app.get('/api/health', (_req, res) => {
   const cookies = getCookiesStatus();
@@ -67,8 +89,20 @@ app.get('/api/health', (_req, res) => {
 
 // On-the-fly lossless YouTube HD Audio+Video stream muxer (Zero disk writes, ~1% CPU via ffmpeg -c copy)
 app.get('/api/stream/:token', async (req, res) => {
-  const disposition = req.query.inline === '1' ? 'inline' : 'attachment';
-  await streamYoutubeMux(req.params.token, req, res, { disposition });
+  try {
+    const disposition = req.query.inline === '1' ? 'inline' : 'attachment';
+    await streamYoutubeMux(req.params.token, req, res, { disposition });
+  } catch (err) {
+    logError('stream_muxer', err.message || 'Stream muxing error', {
+      url: `/api/stream/${req.params.token}`,
+      ip: req.ip,
+      statusCode: 500,
+      details: { stack: err.stack?.split('\n').slice(0, 5) },
+    });
+    if (!res.headersSent) {
+      res.status(500).json({ ok: false, error: 'تعذر بث الملف المطلوب.' });
+    }
+  }
 });
 
 // Main Media / Story / Profile Extraction Endpoint (Zero Media Bandwidth — Metadata & Direct CDN Links Only)
@@ -82,6 +116,7 @@ app.post('/api/extract', apiLimiter, async (req, res) => {
     });
   }
 
+  const startedAt = Date.now();
   try {
     const result = await extractMediaRouter({
       input: url.trim(),
@@ -95,7 +130,19 @@ app.post('/api/extract', apiLimiter, async (req, res) => {
       data: result,
     });
   } catch (err) {
-    console.error('[Extract Error]:', err.message);
+    const durationMs = Date.now() - startedAt;
+    logError('api_extract', err.message || 'حدث خطأ أثناء استخراج الرابط.', {
+      url: url.trim(),
+      mode,
+      platform: platformHint,
+      statusCode: 422,
+      ip: req.ip,
+      details: {
+        durationMs,
+        cookiesStatus: getCookiesStatus().sessions,
+        stack: err.stack?.split('\n').slice(0, 6),
+      },
+    });
     return res.status(422).json({
       ok: false,
       error: err.message || 'حدث خطأ أثناء استخراج الرابط.',
@@ -156,29 +203,109 @@ app.get('/api/image-preview', apiLimiter, async (req, res) => {
   }
 });
 
-// Admin Cookie & Engine Auto-Update Endpoints (Protected by ADMIN_PASSWORD)
-app.get('/api/admin/cookies', (_req, res) => {
-  const status = getCookiesStatus();
-  const engine = getEngineStatus();
+// ============================================================================
+// STANDALONE ADMIN AUTH & DASHBOARD API (/admin)
+// ============================================================================
+app.get('/api/admin/me', (req, res) => {
+  const token = extractBearerToken(req);
+  const authenticated = isValidAdminToken(token);
   res.json({
     ok: true,
-    ...status,
-    engine,
-    passwordConfigured: Boolean(process.env.ADMIN_PASSWORD),
+    authenticated,
+    passwordConfigured: isPasswordConfigured(),
+    isProduction: process.env.NODE_ENV === 'production',
   });
 });
 
-app.post('/api/admin/update-engine', apiLimiter, async (req, res) => {
-  const adminPass = process.env.ADMIN_PASSWORD;
-  if (adminPass && req.body?.password !== adminPass) {
+app.post('/api/admin/login', adminLoginLimiter, (req, res) => {
+  const { password } = req.body || {};
+
+  if (process.env.NODE_ENV === 'production' && !isPasswordConfigured()) {
+    return res.status(403).json({
+      ok: false,
+      error: 'لم يتم ضبط متغير البيئة ADMIN_PASSWORD في Coolify بعد. أضفه لحماية لوحة /admin.',
+    });
+  }
+
+  if (!verifyAdminPassword(password)) {
+    logWarn('admin_auth', 'محاولة دخول فاشلة إلى لوحة الإدارة /admin', {
+      ip: req.ip,
+      statusCode: 401,
+    });
     return res.status(401).json({
       ok: false,
       error: 'كلمة مرور الإدارة غير صحيحة.',
     });
   }
 
+  const session = createAdminSession();
+  logInfo('admin_auth', 'تم تسجيل الدخول بنجاح إلى لوحة الإدارة /admin', {
+    ip: req.ip,
+    statusCode: 200,
+  });
+  return res.json({
+    ok: true,
+    token: session.token,
+    expiresInMs: session.expiresInMs,
+  });
+});
+
+app.post('/api/admin/logout', (req, res) => {
+  revokeAdminToken(extractBearerToken(req));
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/overview', requireAdminAuth, (_req, res) => {
+  const cookies = getCookiesStatus();
+  const engine = getEngineStatus();
+  const { stats } = getLogs({ limit: 1 });
+  const mem = process.memoryUsage();
+
+  res.json({
+    ok: true,
+    cookies,
+    engine,
+    logStats: stats,
+    system: {
+      nodeVersion: process.version,
+      platform: `${process.platform} (${process.arch})`,
+      env: process.env.NODE_ENV || 'development',
+      port: PORT,
+      uptimeSec: Math.floor(process.uptime()),
+      memoryMb: {
+        rss: Math.round(mem.rss / (1024 * 1024)),
+        heapUsed: Math.round(mem.heapUsed / (1024 * 1024)),
+      },
+      ffmpegReady: Boolean(cachedFfmpegPath),
+      ffmpegPath: cachedFfmpegPath,
+      passwordConfigured: isPasswordConfigured(),
+    },
+  });
+});
+
+app.get('/api/admin/logs', requireAdminAuth, (req, res) => {
+  const level = String(req.query.level || 'all');
+  const search = String(req.query.search || '');
+  const limit = Number(req.query.limit || 150);
+  res.json({
+    ok: true,
+    ...getLogs({ level, search, limit }),
+  });
+});
+
+app.delete('/api/admin/logs', requireAdminAuth, (req, res) => {
+  clearLogs();
+  logInfo('admin_logs', 'تم مسح سجل الأخطاء يدوياً من لوحة الإدارة', { ip: req.ip });
+  res.json({ ok: true, message: 'تم مسح سجل الأخطاء بنجاح.' });
+});
+
+app.post('/api/admin/update-engine', requireAdminAuth, apiLimiter, async (req, res) => {
   try {
     const result = await checkAndUpdateYtDlp({ force: false });
+    logInfo('auto_updater', result.updated ? `Updated yt-dlp to ${result.currentVersion}` : `Checked yt-dlp (${result.currentVersion})`, {
+      ip: req.ip,
+      details: result,
+    });
     return res.json({
       ok: true,
       ...result,
@@ -188,6 +315,10 @@ app.post('/api/admin/update-engine', apiLimiter, async (req, res) => {
         : `المحرك محدّث بالفعل لآخر إصدار (${result.currentVersion || 'الأحدث'}).`,
     });
   } catch (err) {
+    logError('auto_updater', err.message || 'تعذر تحديث المحرك حالياً.', {
+      ip: req.ip,
+      statusCode: 500,
+    });
     return res.status(500).json({
       ok: false,
       error: err.message || 'تعذر تحديث المحرك حالياً.',
@@ -195,27 +326,17 @@ app.post('/api/admin/update-engine', apiLimiter, async (req, res) => {
   }
 });
 
-app.post('/api/admin/cookies', apiLimiter, (req, res) => {
-  const adminPass = process.env.ADMIN_PASSWORD;
-  const isProd = process.env.NODE_ENV === 'production';
-
-  if (isProd && !adminPass) {
-    return res.status(403).json({
-      ok: false,
-      error: 'يرجى تعيين متغير البيئة ADMIN_PASSWORD في Coolify لتفعيل إدارة الكوكيز.',
-    });
-  }
-
-  const { password, cookiesText } = req.body || {};
-  if (adminPass && password !== adminPass) {
-    return res.status(401).json({
-      ok: false,
-      error: 'كلمة مرور الإدارة غير صحيحة.',
-    });
-  }
-
+app.post('/api/admin/cookies', requireAdminAuth, apiLimiter, (req, res) => {
+  const { cookiesText } = req.body || {};
   try {
     const status = saveCookiesContent(cookiesText || '');
+    logInfo(
+      'admin_cookies',
+      status.active
+        ? `تم حفظ ودمج الكوكيز (${status.domains.join(' + ')})`
+        : 'تم حذف ملف الكوكيز بالكامل',
+      { ip: req.ip, details: status }
+    );
     return res.json({
       ok: true,
       message: status.active
@@ -224,6 +345,10 @@ app.post('/api/admin/cookies', apiLimiter, (req, res) => {
       ...status,
     });
   } catch (err) {
+    logError('admin_cookies', err.message || 'تعذر حفظ الكوكيز.', {
+      ip: req.ip,
+      statusCode: 400,
+    });
     return res.status(400).json({
       ok: false,
       error: err.message || 'تعذر حفظ الكوكيز.',
@@ -242,16 +367,26 @@ if (fs.existsSync(DIST_DIR)) {
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`🚀 SnapFlow Server listening on http://0.0.0.0:${PORT}`);
+  logInfo('system', `تم تشغيل سيرفر SnapFlow على المنفذ ${PORT}`);
+
   ensureYtDlpBinary()
     .then((bin) => {
       console.log(`✅ yt-dlp ready: ${bin} (v${getEngineStatus().version || 'latest'})`);
+      logInfo('system', `محرك yt-dlp جاهز (${getEngineStatus().version || 'latest'})`);
       startAutoUpdateScheduler();
     })
-    .catch((err) => console.warn(`⚠️ yt-dlp check warning: ${err.message}`));
+    .catch((err) => {
+      console.warn(`⚠️ yt-dlp check warning: ${err.message}`);
+      logWarn('system', `تحذير تهيئة yt-dlp: ${err.message}`);
+    });
 
   resolveFfmpegBinary()
     .then((ff) => {
-      if (ff) console.log(`✅ FFmpeg ready for instant YouTube HD Audio+Video muxing: ${ff}`);
+      cachedFfmpegPath = ff;
+      if (ff) {
+        console.log(`✅ FFmpeg ready for instant YouTube HD Audio+Video muxing: ${ff}`);
+        logInfo('system', `FFmpeg جاهز لدمج الصوت والصورة: ${ff}`);
+      }
     })
     .catch(() => {});
 });
