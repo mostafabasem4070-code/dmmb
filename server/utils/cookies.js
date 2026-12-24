@@ -4,6 +4,8 @@ import path from 'node:path';
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const COOKIES_FILE = path.join(DATA_DIR, 'cookies.txt');
 
+const SUPPORTED_PLATFORMS = ['instagram', 'facebook', 'youtube', 'tiktok', 'twitter'];
+
 export function ensureDataDir() {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -19,10 +21,54 @@ export function getCookiesFilePath() {
   return null;
 }
 
-function parseNetscapeLines(rawText) {
-  const entries = new Map();
-  if (!rawText) return entries;
+function detectPlatformGroup(domain) {
+  const d = String(domain || '').toLowerCase();
+  if (d.includes('instagram')) return 'instagram';
+  if (d.includes('facebook') || d.includes('fb.com') || d.includes('fbcdn')) return 'facebook';
+  if (d.includes('youtube') || d.includes('google.com') || d.includes('youtu.be')) return 'youtube';
+  if (d.includes('tiktok')) return 'tiktok';
+  if (d.includes('twitter') || d === 'x.com' || d.endsWith('.x.com')) return 'twitter';
+  return null;
+}
 
+/**
+ * Parses either Netscape cookies.txt format OR Cookie-Editor JSON array format.
+ * Only extracts cookies belonging to supported social media platforms (privacy-safe!).
+ */
+function parseAnyCookies(rawText) {
+  const entries = new Map();
+  if (!rawText || !rawText.trim()) return entries;
+
+  const trimmedAll = rawText.trim();
+
+  // 1. Check if JSON array (e.g. from Cookie-Editor extension)
+  if (trimmedAll.startsWith('[') || trimmedAll.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmedAll);
+      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed.cookies) ? parsed.cookies : [];
+      for (const c of list) {
+        const domain = String(c.domain || '').trim();
+        const name = String(c.name || '').trim();
+        const value = String(c.value ?? '');
+        const group = detectPlatformGroup(domain);
+        if (!group || !name) continue;
+
+        const includeSub = domain.startsWith('.') ? 'TRUE' : 'FALSE';
+        const cookiePath = String(c.path || '/').trim() || '/';
+        const secure = c.secure ? 'TRUE' : 'FALSE';
+        const expiry = c.expirationDate ? Math.floor(Number(c.expirationDate)) : 0;
+        const prefix = c.httpOnly ? '#HttpOnly_' : '';
+        const line = `${prefix}${domain}\t${includeSub}\t${cookiePath}\t${secure}\t${expiry}\t${name}\t${value}`;
+        const key = `${domain.toLowerCase()}|${cookiePath}|${name}`;
+        entries.set(key, line);
+      }
+      if (entries.size > 0) return entries;
+    } catch {
+      // Fall through to Netscape parser
+    }
+  }
+
+  // 2. Netscape HTTP Cookie File parser
   for (const line of rawText.replace(/\r\n/g, '\n').split('\n')) {
     const trimmed = line.trim();
     if (!trimmed || (trimmed.startsWith('#') && !trimmed.startsWith('#HttpOnly_'))) continue;
@@ -31,9 +77,11 @@ function parseNetscapeLines(rawText) {
     const parts = cleanLine.split('\t');
     if (parts.length >= 7) {
       const domain = parts[0].trim();
+      const group = detectPlatformGroup(domain);
       const cookiePath = parts[2].trim();
       const name = parts[5].trim();
-      if (domain && name) {
+      // Keep only supported social media platforms (never store unrelated site cookies!)
+      if (group && name) {
         const key = `${domain.toLowerCase()}|${cookiePath}|${name}`;
         entries.set(key, isHttpOnly ? `#HttpOnly_${cleanLine}` : cleanLine);
       }
@@ -42,58 +90,47 @@ function parseNetscapeLines(rawText) {
   return entries;
 }
 
-function detectPlatformGroup(domain) {
-  const d = domain.toLowerCase();
-  if (d.includes('instagram')) return 'instagram';
-  if (d.includes('facebook') || d.includes('fb.com')) return 'facebook';
-  if (d.includes('youtube') || d.includes('google')) return 'youtube';
-  if (d.includes('tiktok')) return 'tiktok';
-  if (d.includes('twitter') || d.includes('x.com')) return 'twitter';
-  return d;
-}
-
 /**
  * Smart Cookie Save & Merge:
  * - If content is empty, clears cookies.txt.
- * - Otherwise, merges new platform cookies with existing cookies from OTHER platforms
- *   so pasting Facebook cookies never wipes previously saved Instagram or YouTube cookies!
+ * - Filters strictly to supported social platforms (ignores unrelated sites).
+ * - Merges new platform cookies with existing cookies from OTHER platforms so uploading
+ *   Facebook cookies never wipes previously saved Instagram or YouTube cookies!
  */
 export function saveCookiesContent(content, { replaceAll = false } = {}) {
   ensureDataDir();
   if (!content || !content.trim()) {
     if (fs.existsSync(COOKIES_FILE)) fs.unlinkSync(COOKIES_FILE);
-    return { active: false, domains: [] };
+    return { active: false, domains: [], counts: {}, sessions: {} };
   }
 
-  const incomingMap = parseNetscapeLines(content);
+  const incomingMap = parseAnyCookies(content);
   if (incomingMap.size === 0) {
     throw new Error(
-      'صيغة الكوكيز غير صحيحة. يرجى تصديرها بصيغة Netscape (cookies.txt) باستخدام إضافة مثل Get cookies.txt LOCALLY.'
+      'لم يتم العثور على كوكيز لمنصات مدعومة (فيسبوك / انستجرام / يوتيوب / تيك توك / تويتر). تأكد من أن الملف بصيغة Netscape (cookies.txt) أو JSON.'
     );
   }
 
   const incomingPlatforms = new Set();
   for (const key of incomingMap.keys()) {
-    const domain = key.split('|')[0];
-    incomingPlatforms.add(detectPlatformGroup(domain));
+    const group = detectPlatformGroup(key.split('|')[0]);
+    if (group) incomingPlatforms.add(group);
   }
 
   const finalMap = new Map();
 
-  // Keep existing cookies from platforms NOT being updated right now
+  // Keep existing cookies from platforms NOT present in this upload
   if (!replaceAll && fs.existsSync(COOKIES_FILE)) {
     const existingRaw = fs.readFileSync(COOKIES_FILE, 'utf8');
-    const existingMap = parseNetscapeLines(existingRaw);
+    const existingMap = parseAnyCookies(existingRaw);
     for (const [key, line] of existingMap.entries()) {
-      const domain = key.split('|')[0];
-      const platform = detectPlatformGroup(domain);
-      if (!incomingPlatforms.has(platform)) {
+      const group = detectPlatformGroup(key.split('|')[0]);
+      if (group && !incomingPlatforms.has(group)) {
         finalMap.set(key, line);
       }
     }
   }
 
-  // Add/update incoming cookies
   for (const [key, line] of incomingMap.entries()) {
     finalMap.set(key, line);
   }
@@ -106,33 +143,43 @@ export function saveCookiesContent(content, { replaceAll = false } = {}) {
 export function getCookiesStatus() {
   const filePath = getCookiesFilePath();
   if (!filePath) {
-    return { active: false, domains: [], updatedAt: null };
+    return { active: false, domains: [], counts: {}, sessions: {}, updatedAt: null };
   }
   const raw = fs.readFileSync(filePath, 'utf8');
-  const entries = parseNetscapeLines(raw);
+  const entries = parseAnyCookies(raw);
   const domains = new Set();
-  for (const key of entries.keys()) {
-    const d = key.split('|')[0];
-    const group = detectPlatformGroup(d);
-    if (['instagram', 'facebook', 'youtube', 'tiktok', 'twitter'].includes(group)) {
-      domains.add(group);
-    }
-  }
-  const stat = fs.statSync(filePath);
-  const names = { instagram: new Set(), facebook: new Set(), youtube: new Set() };
+  const counts = {};
+  const names = {
+    instagram: new Set(),
+    facebook: new Set(),
+    youtube: new Set(),
+    tiktok: new Set(),
+    twitter: new Set(),
+  };
+
   for (const [key, line] of entries.entries()) {
     const group = detectPlatformGroup(key.split('|')[0]);
-    if (names[group]) names[group].add(line.replace(/^#HttpOnly_/, '').split('\t')[5]);
+    if (group && SUPPORTED_PLATFORMS.includes(group)) {
+      domains.add(group);
+      counts[group] = (counts[group] || 0) + 1;
+      const cookieName = line.replace(/^#HttpOnly_/, '').split('\t')[5];
+      if (cookieName) names[group].add(cookieName);
+    }
   }
-  // A platform counts as "logged in" only if it has its real session cookies
+
   const sessions = {
     instagram: names.instagram.has('sessionid'),
     facebook: names.facebook.has('c_user') && names.facebook.has('xs'),
     youtube: names.youtube.has('SID') || names.youtube.has('__Secure-3PSID') || names.youtube.has('LOGIN_INFO'),
+    tiktok: names.tiktok.has('sessionid') || names.tiktok.has('sid_tt'),
+    twitter: names.twitter.has('auth_token'),
   };
+
+  const stat = fs.statSync(filePath);
   return {
     active: entries.size > 0,
     domains: Array.from(domains),
+    counts,
     sessions,
     updatedAt: stat.mtime.toISOString(),
   };
@@ -143,7 +190,7 @@ export function getCookieHeaderForDomain(domainKeyword) {
   if (!filePath) return '';
 
   const raw = fs.readFileSync(filePath, 'utf8');
-  const entries = parseNetscapeLines(raw);
+  const entries = parseAnyCookies(raw);
   const pairs = [];
   for (const [key, line] of entries.entries()) {
     const domain = key.split('|')[0];

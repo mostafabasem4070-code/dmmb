@@ -22,6 +22,8 @@ import {
   Server,
   Activity,
   FileWarning,
+  Upload,
+  FileText,
 } from 'lucide-react';
 
 const TOKEN_STORAGE_KEY = 'snapflow_admin_token';
@@ -48,6 +50,80 @@ function formatDate(iso) {
   } catch {
     return iso;
   }
+}
+
+function analyzeCookieTextLocally(rawText) {
+  const detectGroup = (domain) => {
+    const d = String(domain || '').toLowerCase();
+    if (d.includes('instagram')) return 'instagram';
+    if (d.includes('facebook') || d.includes('fb.com') || d.includes('fbcdn')) return 'facebook';
+    if (d.includes('youtube') || d.includes('google.com') || d.includes('youtu.be')) return 'youtube';
+    if (d.includes('tiktok')) return 'tiktok';
+    if (d.includes('twitter') || d === 'x.com' || d.endsWith('.x.com')) return 'twitter';
+    return null;
+  };
+
+  const counts = {};
+  const names = {
+    instagram: new Set(),
+    facebook: new Set(),
+    youtube: new Set(),
+    tiktok: new Set(),
+    twitter: new Set(),
+  };
+  let ignoredOther = 0;
+
+  const trimmedAll = String(rawText || '').trim();
+  if (!trimmedAll) return null;
+
+  if (trimmedAll.startsWith('[') || trimmedAll.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmedAll);
+      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed.cookies) ? parsed.cookies : [];
+      for (const c of list) {
+        const g = detectGroup(c.domain);
+        if (!g) {
+          ignoredOther++;
+          continue;
+        }
+        counts[g] = (counts[g] || 0) + 1;
+        if (c.name) names[g].add(c.name);
+      }
+    } catch {
+      // fall through
+    }
+  } else {
+    for (const line of rawText.replace(/\r\n/g, '\n').split('\n')) {
+      const t = line.trim();
+      if (!t || (t.startsWith('#') && !t.startsWith('#HttpOnly_'))) continue;
+      const parts = t.replace(/^#HttpOnly_/, '').split('\t');
+      if (parts.length >= 7) {
+        const g = detectGroup(parts[0]);
+        if (!g) {
+          ignoredOther++;
+          continue;
+        }
+        counts[g] = (counts[g] || 0) + 1;
+        if (parts[5]) names[g].add(parts[5]);
+      }
+    }
+  }
+
+  const totalSupported = Object.values(counts).reduce((a, b) => a + b, 0);
+  if (totalSupported === 0) return { totalSupported: 0, ignoredOther, counts: {}, sessions: {} };
+
+  return {
+    totalSupported,
+    ignoredOther,
+    counts,
+    sessions: {
+      instagram: names.instagram.has('sessionid'),
+      facebook: names.facebook.has('c_user') && names.facebook.has('xs'),
+      youtube: names.youtube.has('SID') || names.youtube.has('__Secure-3PSID') || names.youtube.has('LOGIN_INFO'),
+      tiktok: names.tiktok.has('sessionid') || names.tiktok.has('sid_tt'),
+      twitter: names.twitter.has('auth_token'),
+    },
+  };
 }
 
 export default function AdminPage({ darkMode, setDarkMode }) {
@@ -78,6 +154,8 @@ export default function AdminPage({ darkMode, setDarkMode }) {
 
   // Cookies state
   const [cookiesText, setCookiesText] = useState('');
+  const [cookieFileName, setCookieFileName] = useState('');
+  const [cookiePreview, setCookiePreview] = useState(null);
   const [cookieSaving, setCookieSaving] = useState(false);
   const [cookieFeedback, setCookieFeedback] = useState(null);
 
@@ -221,13 +299,37 @@ export default function AdminPage({ darkMode, setDarkMode }) {
       const data = await res.json();
       if (!res.ok || !data.ok) throw new Error(data.error || 'تعذر حفظ الكوكيز.');
       setCookieFeedback({ type: 'success', text: data.message });
-      if (clear) setCookiesText('');
+      if (clear) {
+        setCookiesText('');
+        setCookieFileName('');
+        setCookiePreview(null);
+      } else {
+        setCookieFileName('');
+        setCookiePreview(null);
+        setCookiesText('');
+      }
       fetchDashboardData();
     } catch (err) {
       setCookieFeedback({ type: 'error', text: err.message });
     } finally {
       setCookieSaving(false);
     }
+  };
+
+  const handleCookieFileChange = (file) => {
+    if (!file) return;
+    setCookieFeedback(null);
+    setCookieFileName(file.name);
+    const reader = new FileReader();
+    reader.onload = () => {
+      const content = String(reader.result || '');
+      setCookiesText(content);
+      setCookiePreview(analyzeCookieTextLocally(content));
+    };
+    reader.onerror = () => {
+      setCookieFeedback({ type: 'error', text: 'تعذر قراءة الملف المختار.' });
+    };
+    reader.readAsText(file, 'utf-8');
   };
 
   const handleUpdateEngine = async () => {
@@ -660,47 +762,136 @@ export default function AdminPage({ darkMode, setDarkMode }) {
         {/* TAB 2: COOKIES & SESSIONS */}
         {activeTab === 'cookies' && (
           <section className="rounded-3xl bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 p-6 space-y-5">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
               {[
-                ['facebook', 'فيسبوك (c_user + xs)'],
-                ['instagram', 'انستجرام (sessionid)'],
-                ['youtube', 'يوتيوب (SID)'],
+                ['facebook', 'فيسبوك'],
+                ['instagram', 'انستجرام'],
+                ['youtube', 'يوتيوب'],
+                ['tiktok', 'تيك توك'],
+                ['twitter', 'تويتر / X'],
               ].map(([key, label]) => {
                 const ok = Boolean(cookies.sessions?.[key]);
+                const count = cookies.counts?.[key] || 0;
                 return (
                   <div
                     key={key}
-                    className={`p-3.5 rounded-2xl text-xs font-bold border flex items-center gap-2 ${
+                    className={`p-3 rounded-2xl text-xs font-bold border flex items-center gap-2 ${
                       ok
                         ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20'
-                        : 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/25'
+                        : count > 0
+                          ? 'bg-sky-500/10 text-sky-600 dark:text-sky-400 border-sky-500/20'
+                          : 'bg-slate-100/70 dark:bg-slate-800/60 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700/60'
                     }`}
                   >
                     {ok ? <CheckCircle2 className="w-4 h-4 shrink-0" /> : <Info className="w-4 h-4 shrink-0" />}
-                    <span>
-                      {ok ? 'جلسة نشطة: ' : 'بدون جلسة: '}
-                      {label}
-                    </span>
+                    <div className="min-w-0">
+                      <div className="truncate">{label}</div>
+                      <div className="text-[10px] opacity-80">
+                        {ok ? `جلسة نشطة (${count})` : count > 0 ? `بدون جلسة (${count})` : 'غير مضاف'}
+                      </div>
+                    </div>
                   </div>
                 );
               })}
             </div>
 
-            <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/60 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-              <strong>الدمج الذكي التلقائي:</strong> الصق كوكيز أي منصة بصيغة Netscape (من إضافة{' '}
-              <code>Get cookies.txt LOCALLY</code>) وسيقوم السيرفر بحفظها ودمجها تلقائياً مع المنصات الأخرى في{' '}
-              <code>/app/data/cookies.txt</code> دون مسح الجلسات السابقة.
-            </div>
+            {/* File Picker & Dropzone for Multi-Platform Cookies */}
+            <label
+              onDragOver={(e) => e.preventDefault()}
+              onDrop={(e) => {
+                e.preventDefault();
+                const file = e.dataTransfer?.files?.[0];
+                if (file) handleCookieFileChange(file);
+              }}
+              className="flex flex-col items-center justify-center gap-2.5 p-6 rounded-2xl border-2 border-dashed border-indigo-400/50 dark:border-indigo-500/40 bg-indigo-500/5 hover:bg-indigo-500/10 transition-colors cursor-pointer text-center"
+            >
+              <input
+                type="file"
+                accept=".txt,.json,text/plain,application/json"
+                className="hidden"
+                onChange={(e) => handleCookieFileChange(e.target.files?.[0])}
+              />
+              <div className="w-12 h-12 rounded-2xl bg-indigo-600/15 text-indigo-600 dark:text-indigo-400 flex items-center justify-center">
+                <Upload className="w-6 h-6" />
+              </div>
+              <div>
+                <p className="text-sm font-extrabold text-slate-900 dark:text-white">
+                  {cookieFileName ? (
+                    <span className="inline-flex items-center gap-1.5 text-indigo-600 dark:text-indigo-400">
+                      <FileText className="w-4 h-4" />
+                      {cookieFileName}
+                    </span>
+                  ) : (
+                    'اضغط لاختيار ملف cookies.txt (أو اسحبه وأفلته هنا)'
+                  )}
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  يدعم ملفات Netscape (<code>.txt</code>) و <code>JSON</code> المجمّعة؛ يستخرج المنصات المدعومة فقط تلقائياً
+                  ويتجاهل باقي المواقع لحماية خصوصيتك.
+                </p>
+              </div>
+            </label>
+
+            {/* Live Detected Platforms Preview */}
+            {cookiePreview && (
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold">
+                  <span className="text-slate-800 dark:text-slate-200">
+                    نتيجة الفحص التلقائي للملف:
+                  </span>
+                  <span className="text-slate-500 dark:text-slate-400">
+                    تم استخراج {cookiePreview.totalSupported} كوكيز مدعوم
+                    {cookiePreview.ignoredOther > 0 ? ` • وتجاهل ${cookiePreview.ignoredOther} لمواقع أخرى` : ''}
+                  </span>
+                </div>
+                {cookiePreview.totalSupported > 0 ? (
+                  <div className="flex flex-wrap gap-2">
+                    {Object.entries(cookiePreview.counts).map(([platform, cnt]) => {
+                      const labels = {
+                        facebook: 'فيسبوك',
+                        instagram: 'انستجرام',
+                        youtube: 'يوتيوب',
+                        tiktok: 'تيك توك',
+                        twitter: 'تويتر / X',
+                      };
+                      const hasSession = cookiePreview.sessions?.[platform];
+                      return (
+                        <span
+                          key={platform}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold border ${
+                            hasSession
+                              ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20'
+                              : 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/25'
+                          }`}
+                        >
+                          {hasSession ? '✓' : '!'} {labels[platform] || platform}: {cnt} كوكيز
+                          {hasSession ? ' (جلسة صالحة)' : ' (بدون تسجيل دخول)'}
+                        </span>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-xs font-bold text-rose-600 dark:text-rose-400">
+                    لم يتم العثور على أي كوكيز لمنصة مدعومة داخل هذا الملف.
+                  </p>
+                )}
+              </div>
+            )}
 
             <div>
               <label className="block text-xs font-bold mb-1.5 text-slate-700 dark:text-slate-300">
-                محتوى ملف Netscape Cookies (cookies.txt)
+                أو الصق محتوى ملف الكوكيز يدوياً (Netscape / JSON)
               </label>
               <textarea
-                rows={8}
+                rows={5}
                 dir="ltr"
                 value={cookiesText}
-                onChange={(e) => setCookiesText(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setCookiesText(val);
+                  setCookieFileName('');
+                  setCookiePreview(val.trim() ? analyzeCookieTextLocally(val) : null);
+                }}
                 placeholder={"# Netscape HTTP Cookie File\n.instagram.com\tTRUE\t/\tTRUE\t..."}
                 className="w-full p-4 rounded-2xl font-mono text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />
