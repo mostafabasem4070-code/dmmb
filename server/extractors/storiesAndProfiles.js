@@ -100,7 +100,7 @@ async function refreshIgProfileRelaySignature(html) {
   return igProfileRelayCache;
 }
 
-async function queryIgRelayHdProfile(username, pk, lsd, csrf, cookieStr) {
+async function queryIgRelayHdProfile(username, pk, { lsd, csrf = '', cookieStr = '', fbDtsg = '', actorId = '0' }) {
   const vars = {
     enable_integrity_filters: true,
     id: String(pk),
@@ -110,44 +110,82 @@ async function queryIgRelayHdProfile(username, pk, lsd, csrf, cookieStr) {
     vars[`__relay_internal__pv__${p}relayprovider`] = p === 'PolarisCannesGuardianExperienceEnabled';
   }
 
+  const hasSession = /(?:^|;\s*)sessionid=/.test(cookieStr);
+  const effectiveUser = hasSession && actorId && actorId !== '0' ? String(actorId) : '0';
+
+  const paramsObj = {
+    av: effectiveUser,
+    __d: 'www',
+    __user: effectiveUser,
+    __a: '1',
+    __req: '1',
+    lsd,
+    fb_api_caller_class: 'RelayModern',
+    fb_api_req_friendly_name: 'PolarisProfilePageContentQuery',
+    variables: JSON.stringify(vars),
+    server_timestamps: 'true',
+    doc_id: igProfileRelayCache.docId,
+  };
+  if (hasSession && fbDtsg) {
+    paramsObj.fb_dtsg = fbDtsg;
+  }
+
+  const headers = {
+    'Content-Type': 'application/x-www-form-urlencoded',
+    'User-Agent': DESKTOP_UA,
+    'X-IG-App-ID': IG_APP_ID,
+    'X-FB-LSD': lsd,
+    'X-ASBD-ID': '129477',
+    'X-FB-Friendly-Name': 'PolarisProfilePageContentQuery',
+    'Sec-Fetch-Dest': 'empty',
+    'Sec-Fetch-Mode': 'cors',
+    'Sec-Fetch-Site': 'same-origin',
+    Origin: 'https://www.instagram.com',
+    Referer: `https://www.instagram.com/${username}/`,
+  };
+  if (csrf) headers['X-CSRFToken'] = csrf;
+  if (cookieStr) headers.Cookie = cookieStr;
+
   const res = await fetch('https://www.instagram.com/graphql/query', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'User-Agent': DESKTOP_UA,
-      'X-IG-App-ID': IG_APP_ID,
-      'X-FB-LSD': lsd,
-      'X-CSRFToken': csrf,
-      'X-ASBD-ID': '129477',
-      'X-FB-Friendly-Name': 'PolarisProfilePageContentQuery',
-      'Sec-Fetch-Dest': 'empty',
-      'Sec-Fetch-Mode': 'cors',
-      'Sec-Fetch-Site': 'same-origin',
-      Origin: 'https://www.instagram.com',
-      Referer: `https://www.instagram.com/${username}/`,
-      Cookie: cookieStr,
-    },
-    body: new URLSearchParams({
-      av: '0',
-      __d: 'www',
-      __user: '0',
-      __a: '1',
-      __req: '1',
-      lsd,
-      fb_api_caller_class: 'RelayModern',
-      fb_api_req_friendly_name: 'PolarisProfilePageContentQuery',
-      variables: JSON.stringify(vars),
-      server_timestamps: 'true',
-      doc_id: igProfileRelayCache.docId,
-    }),
+    headers,
+    body: new URLSearchParams(paramsObj),
     signal: AbortSignal.timeout(12000),
   });
 
-  if (!res.ok) return null;
+  if (!res.ok) {
+    return { __httpStatus: res.status };
+  }
   const rawText = await res.text();
-  // Strip Meta's anti-JSON-hijacking prefix ("for (;;);") returned on logged-in GraphQL responses!
   const cleanText = rawText.replace(/^\s*for\s*\(\s*;\s*;\s*\)\s*;\s*/, '').trim();
   return JSON.parse(cleanText);
+}
+
+/**
+ * Fetches a clean anonymous LSD + csrftoken from /accounts/login/ (no sessionid),
+ * allowing PolarisProfilePageContentQuery to succeed without fb_dtsg even on VPS!
+ */
+async function fetchCleanAnonIgTokens() {
+  const res = await fetch('https://www.instagram.com/accounts/login/', {
+    headers: {
+      'User-Agent': DESKTOP_UA,
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'en-US,en;q=0.9',
+      'Sec-Fetch-Dest': 'document',
+      'Sec-Fetch-Mode': 'navigate',
+      'Sec-Fetch-Site': 'none',
+    },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) return null;
+  const setCookies = res.headers.getSetCookie ? res.headers.getSetCookie() : [];
+  const cookieStr = setCookies.map((c) => c.split(';')[0]).join('; ');
+  const csrf = cookieStr.match(/csrftoken=([^;]+)/)?.[1] || '';
+  const html = await res.text();
+  const lsd = html.match(/"LSD",\[\],\{"token":"([^"]+)"\}/)?.[1] || '';
+  if (!lsd) return null;
+  return { lsd, csrf, cookieStr, html };
 }
 
 /**
@@ -261,11 +299,13 @@ export async function extractInstagramProfilePicture(targetUrl) {
     htmlSnippet: null,
   };
 
-  // Step 1: Load the profile document (numeric pk, LSD token, CSRF cookie, preloaded user JSON)
+  // Step 1: Load the profile document (numeric pk, LSD token, fb_dtsg, CSRF cookie, preloaded user JSON)
   let html = '';
   let mergedCookies = savedCookies || '';
   let csrf = '';
   let lsd = '';
+  let fbDtsg = '';
+  let actorId = savedCookies.match(/(?:^|;\s*)ds_user_id=(\d+)/)?.[1] || '0';
 
   for (const lang of ['en-US,en;q=0.9', 'en-GB,en;q=0.8']) {
     try {
@@ -292,6 +332,15 @@ export async function extractInstagramProfilePicture(targetUrl) {
       csrf = mergedCookies.match(/csrftoken=([^;]+)/)?.[1] || '';
       html = await pageRes.text();
       lsd = html.match(/"LSD",\[\],\{"token":"([^"]+)"\}/)?.[1] || '';
+      fbDtsg =
+        html.match(/"DTSGInitialData"\s*,\s*\[\]\s*,\s*\{\s*"token"\s*:\s*"([^"]+)"/)?.[1] ||
+        html.match(/"DTSGInitData"\s*,\s*\[\]\s*,\s*\{\s*"token"\s*:\s*"([^"]+)"/)?.[1] ||
+        html.match(/"dtsg"\s*:\s*\{\s*"token"\s*:\s*"([^"]+)"/)?.[1] ||
+        '';
+      const htmlActor =
+        html.match(/"viewerId"\s*:\s*"(\d+)"/)?.[1] ||
+        html.match(/"actorID"\s*:\s*"(\d+)"/)?.[1];
+      if (htmlActor && htmlActor !== '0') actorId = htmlActor;
 
       // Logged-out AND logged-in Instagram profile HTML userID locations
       const pkMatch =
@@ -300,8 +349,8 @@ export async function extractInstagramProfilePicture(targetUrl) {
         html.match(/profilePage_(\d+)/) ||
         html.match(/"profile_id"\s*:\s*"(\d+)"/) ||
         html.match(/"target_id"\s*:\s*"(\d+)"/) ||
-        html.match(/"user_id"\s*:\s*"(\d+)"/) ||
-        html.match(/"props"\s*:\s*\{\s*"id"\s*:\s*"(\d{5,})"/);
+        html.match(/"props"\s*:\s*\{[^}]*"id"\s*:\s*"(\d{5,})"/) ||
+        html.match(/"user_id"\s*:\s*"(\d+)"/);
       if (pkMatch?.[1]) userId = pkMatch[1];
 
       const xigIdx = html.indexOf('"xig_user_by_username"');
@@ -322,53 +371,159 @@ export async function extractInstagramProfilePicture(targetUrl) {
       if (html.includes('"is_private":true')) isPrivate = true;
       diag.hasUserId = Boolean(userId);
       diag.hasLsd = Boolean(lsd);
+      diag.hasDtsg = Boolean(fbDtsg);
       if (userId) break;
     } catch (err) {
       diag.pageError = err.message;
     }
   }
 
-  // Step 2: Relay GraphQL (TRUE 1080x1080 hd_profile_pic_url_info) — fast & avoids /api/v1/ 429 rate-limits on VPS!
+  const applyGqlUser = (gqlUser, sourceName) => {
+    if (!gqlUser) return false;
+    const bestHd =
+      gqlUser.hd_profile_pic_url_info?.url ||
+      gqlUser.hd_profile_pic_versions?.slice(-1)?.[0]?.url ||
+      gqlUser.profile_pic_url;
+    if (bestHd && !isAnonymousOrInvalidIgAvatar(bestHd)) {
+      const resCheck = detectIgAvatarResolution(bestHd);
+      if (!hdPicUrl || resCheck.isTrueHd) {
+        hdPicUrl = bestHd;
+        diag.sourceUsed = sourceName;
+      }
+    } else if (bestHd) {
+      diag.rejectedPlaceholder = true;
+    }
+    if (gqlUser.profile_pic_url && !stdPicUrl && !isAnonymousOrInvalidIgAvatar(gqlUser.profile_pic_url)) {
+      stdPicUrl = gqlUser.profile_pic_url;
+    }
+    if (gqlUser.full_name) fullName = gqlUser.full_name;
+    if (gqlUser.biography) bio = gqlUser.biography;
+    if (typeof gqlUser.is_private === 'boolean') isPrivate = gqlUser.is_private;
+    return Boolean(hdPicUrl && detectIgAvatarResolution(hdPicUrl).isTrueHd);
+  };
+
+  // Step 2A: Relay GraphQL (with fb_dtsg + actorId when logged in, or direct lsd when logged out)
   if (!hdPicUrl && userId && lsd) {
     try {
-      let gqlJson = await queryIgRelayHdProfile(username, userId, lsd, csrf, mergedCookies);
+      let gqlJson = await queryIgRelayHdProfile(username, userId, {
+        lsd,
+        csrf,
+        cookieStr: mergedCookies,
+        fbDtsg,
+        actorId,
+      });
 
-      // Self-healing: if Instagram rotated doc_id or added a new relayprovider variable, auto-discover & retry once
       const missingVar = gqlJson?.errors?.some((e) =>
         String(e.message || '').includes('missing_required_variable_value')
       );
-      if ((!gqlJson?.data?.user?.hd_profile_pic_url_info?.url || missingVar) && html) {
+      if ((!gqlJson?.data?.user?.hd_profile_pic_url_info?.url || missingVar) && html && !gqlJson?.error) {
         await refreshIgProfileRelaySignature(html);
-        gqlJson = await queryIgRelayHdProfile(username, userId, lsd, csrf, mergedCookies);
+        gqlJson = await queryIgRelayHdProfile(username, userId, {
+          lsd,
+          csrf,
+          cookieStr: mergedCookies,
+          fbDtsg,
+          actorId,
+        });
       }
 
-      diag.gqlStatus = gqlJson?.data?.user ? 'ok' : (gqlJson?.errors?.[0]?.message || 'empty');
-      const gqlUser = gqlJson?.data?.user;
-      if (gqlUser) {
-        const bestHd =
-          gqlUser.hd_profile_pic_url_info?.url ||
-          gqlUser.hd_profile_pic_versions?.slice(-1)?.[0]?.url ||
-          gqlUser.profile_pic_url;
-        if (bestHd && !isAnonymousOrInvalidIgAvatar(bestHd)) {
-          hdPicUrl = bestHd;
-          diag.sourceUsed = 'relay_graphql';
-        } else if (bestHd) {
-          diag.rejectedPlaceholder = true;
-        }
-        if (gqlUser.profile_pic_url && !stdPicUrl && !isAnonymousOrInvalidIgAvatar(gqlUser.profile_pic_url)) {
-          stdPicUrl = gqlUser.profile_pic_url;
-        }
-        if (gqlUser.full_name) fullName = gqlUser.full_name;
-        if (gqlUser.biography) bio = gqlUser.biography;
-        if (typeof gqlUser.is_private === 'boolean') isPrivate = gqlUser.is_private;
-      }
+      diag.gqlStatus = gqlJson?.data?.user
+        ? 'ok'
+        : gqlJson?.error
+          ? `async_err_${gqlJson.error}_${gqlJson.errorSummary || ''}`
+          : gqlJson?.errors?.[0]?.message || `http_${gqlJson?.__httpStatus || 'empty'}`;
+
+      applyGqlUser(gqlJson?.data?.user, 'relay_graphql_primary');
     } catch (err) {
       diag.gqlStatus = err.message;
     }
   }
 
-  // Step 2b: Fallback logged-in web_profile_info API with full same-origin CSRF headers
-  if (savedCookies && (!userId || !hdPicUrl)) {
+  // Step 2B: Clean Anonymous Relay GraphQL (NO sessionid!) using /accounts/login/ LSD token
+  // Bypasses any logged-in session CSRF/DTSG mismatch or session rate-limit once userId is known!
+  if ((!hdPicUrl || !detectIgAvatarResolution(hdPicUrl).isTrueHd) && userId && savedCookies) {
+    try {
+      const anonTokens = await fetchCleanAnonIgTokens();
+      if (anonTokens?.lsd) {
+        let anonGql = await queryIgRelayHdProfile(username, userId, {
+          lsd: anonTokens.lsd,
+          csrf: anonTokens.csrf,
+          cookieStr: anonTokens.cookieStr,
+        });
+        if (!anonGql?.data?.user?.hd_profile_pic_url_info?.url && anonTokens.html && !anonGql?.error) {
+          await refreshIgProfileRelaySignature(anonTokens.html);
+          anonGql = await queryIgRelayHdProfile(username, userId, {
+            lsd: anonTokens.lsd,
+            csrf: anonTokens.csrf,
+            cookieStr: anonTokens.cookieStr,
+          });
+        }
+        diag.anonGqlStatus = anonGql?.data?.user
+          ? 'ok'
+          : anonGql?.error
+            ? `async_err_${anonGql.error}`
+            : anonGql?.errors?.[0]?.message || 'empty';
+        applyGqlUser(anonGql?.data?.user, 'relay_graphql_anon');
+      }
+    } catch (err) {
+      diag.anonGqlStatus = err.message;
+    }
+  }
+
+  // Step 3A: Web users/{userId}/info/ with MATCHING Desktop UA + Web App-ID + CSRF (fixes the 403 UA/App-ID mismatch!)
+  if ((!hdPicUrl || !detectIgAvatarResolution(hdPicUrl).isTrueHd) && userId && savedCookies) {
+    const apiCsrf = savedCookies.match(/csrftoken=([^;]+)/)?.[1] || csrf || '';
+    for (const host of ['www.instagram.com', 'i.instagram.com']) {
+      try {
+        const infoRes = await fetch(`https://${host}/api/v1/users/${userId}/info/`, {
+          headers: {
+            'User-Agent': DESKTOP_UA,
+            'X-IG-App-ID': IG_APP_ID,
+            'X-CSRFToken': apiCsrf,
+            'X-ASBD-ID': '129477',
+            'X-IG-WWW-Claim': '0',
+            Origin: 'https://www.instagram.com',
+            Referer: `https://www.instagram.com/${username}/`,
+            Accept: '*/*',
+            Cookie: savedCookies,
+          },
+          signal: AbortSignal.timeout(10000),
+        });
+        diag[`infoStatus_${host.split('.')[0]}`] = infoRes.status;
+        if (infoRes.ok) {
+          const infoJson = await infoRes.json();
+          if (applyGqlUser(infoJson?.user, `users_info_${host.split('.')[0]}`)) break;
+        }
+      } catch (err) {
+        diag[`infoErr_${host.split('.')[0]}`] = err.message;
+      }
+    }
+  }
+
+  // Step 3B: Android users/{userId}/info/ with MATCHING Android App-ID (567067343352427)
+  if ((!hdPicUrl || !detectIgAvatarResolution(hdPicUrl).isTrueHd) && userId && savedCookies) {
+    try {
+      const infoRes = await fetch(`https://i.instagram.com/api/v1/users/${userId}/info/`, {
+        headers: {
+          'User-Agent':
+            'Instagram 317.0.0.34.109 Android (33/13; 420dpi; 1080x2400; samsung; SM-G991B; o1s; exynos2100; en_US; 561516249)',
+          'X-IG-App-ID': '567067343352427',
+          Cookie: savedCookies,
+        },
+        signal: AbortSignal.timeout(10000),
+      });
+      diag.mobileApiStatus = infoRes.status;
+      if (infoRes.ok) {
+        const infoJson = await infoRes.json();
+        applyGqlUser(infoJson?.user, 'android_users_info');
+      }
+    } catch (err) {
+      diag.mobileApiError = err.message;
+    }
+  }
+
+  // Step 3C: Fallback logged-in web_profile_info API (only if still missing userId or HD URL)
+  if (savedCookies && (!userId || !hdPicUrl || !detectIgAvatarResolution(hdPicUrl).isTrueHd)) {
     const apiCsrf = savedCookies.match(/csrftoken=([^;]+)/)?.[1] || csrf || '';
     try {
       const apiRes = await fetch(
@@ -398,11 +553,13 @@ export async function extractInstagramProfilePicture(targetUrl) {
         if (u) {
           userId = u.id || userId;
           if (!isAnonymousOrInvalidIgAvatar(u.profile_pic_url)) stdPicUrl = u.profile_pic_url;
-          if (!isAnonymousOrInvalidIgAvatar(u.profile_pic_url_hd)) hdPicUrl = u.profile_pic_url_hd;
+          if (!isAnonymousOrInvalidIgAvatar(u.profile_pic_url_hd)) {
+            hdPicUrl = u.profile_pic_url_hd;
+            diag.sourceUsed = 'web_profile_info';
+          }
           fullName = u.full_name || fullName;
           bio = u.biography || bio;
           isPrivate = Boolean(u.is_private);
-          diag.sourceUsed = 'web_profile_info';
         }
       }
     } catch (err) {
@@ -410,125 +567,28 @@ export async function extractInstagramProfilePicture(targetUrl) {
     }
   }
 
-  // Step 2c: If still missing userId, try Instagram search API (with session)
-  if (!userId && savedCookies) {
-    try {
-      const apiCsrf = savedCookies.match(/csrftoken=([^;]+)/)?.[1] || csrf || '';
-      const sRes = await fetch(
-        `https://www.instagram.com/api/v1/web/search/topsearch/?context=blended&query=${encodeURIComponent(username)}&include_reel=false`,
-        {
-          headers: {
-            'User-Agent': DESKTOP_UA,
-            'X-IG-App-ID': IG_APP_ID,
-            'X-CSRFToken': apiCsrf,
-            'X-ASBD-ID': '129477',
-            Referer: 'https://www.instagram.com/',
-            Accept: '*/*',
-            Cookie: savedCookies,
-          },
-          signal: AbortSignal.timeout(10000),
-        }
-      );
-      diag.searchStatus = sRes.status;
-      if (sRes.ok) {
-        const sJson = await sRes.json();
-        const hit = (sJson?.users || []).find(
-          (item) => String(item?.user?.username || '').toLowerCase() === username.toLowerCase()
-        )?.user;
-        if (hit) {
-          userId = String(hit.pk || hit.id || '');
-          fullName = hit.full_name || fullName;
-          isPrivate = Boolean(hit.is_private);
-          if (!stdPicUrl && !isAnonymousOrInvalidIgAvatar(hit.profile_pic_url)) {
-            stdPicUrl = hit.profile_pic_url;
-          }
-        }
-      }
-    } catch (err) {
-      diag.searchError = err.message;
-    }
-  }
+  // Step 4: Scan embedded HD / standard profile pic occurrences in HTML (matching target user's image filename!)
+  if ((!hdPicUrl || !detectIgAvatarResolution(hdPicUrl).isTrueHd) && html) {
+    const ogImgRaw = html.match(/<meta\s+property="og:image"\s+content="([^"]+)"/i)?.[1];
+    const ogImg = ogImgRaw ? unescapeHtmlAndJson(ogImgRaw) : null;
+    const refUrl = stdPicUrl || (ogImg && !isAnonymousOrInvalidIgAvatar(ogImg) ? ogImg : null);
+    const refFileName = refUrl ? refUrl.split('?')[0].split('/').pop() : null;
 
-  // Step 3: Fallback authenticated mobile API (i.instagram.com/api/v1/users/{id}/info/)
-  if (!hdPicUrl && userId && savedCookies) {
-    try {
-      const infoRes = await fetch(`https://i.instagram.com/api/v1/users/${userId}/info/`, {
-        headers: {
-          'User-Agent':
-            'Instagram 317.0.0.34.109 Android (33/13; 420dpi; 1080x2400; samsung; SM-G991B; o1s; exynos2100; en_US; 561516249)',
-          'X-IG-App-ID': IG_APP_ID,
-          Cookie: savedCookies,
-        },
-        signal: AbortSignal.timeout(10000),
-      });
-      diag.mobileApiStatus = infoRes.status;
-      if (infoRes.ok) {
-        const infoJson = await infoRes.json();
-        const bestHd =
-          infoJson?.user?.hd_profile_pic_url_info?.url ||
-          infoJson?.user?.hd_profile_pic_versions?.slice(-1)?.[0]?.url;
-        if (bestHd && !isAnonymousOrInvalidIgAvatar(bestHd)) {
-          hdPicUrl = bestHd;
-          diag.sourceUsed = 'mobile_users_info';
-        }
-        if (infoJson?.user?.full_name) fullName = infoJson.user.full_name;
-        if (typeof infoJson?.user?.is_private === 'boolean') isPrivate = infoJson.user.is_private;
-      }
-    } catch (err) {
-      diag.mobileApiError = err.message;
-    }
-  }
+    const allHdMatches = [
+      ...html.matchAll(/"hd_profile_pic_url_info"\s*:\s*\{\s*"url"\s*:\s*"([^"]+)"/g),
+      ...html.matchAll(/"profile_pic_url_hd"\s*:\s*"([^"]+)"/g),
+    ]
+      .map((m) => unescapeHtmlAndJson(m[1]))
+      .filter((u) => !refFileName || u.includes(refFileName));
 
-  // Step 3b: If still only low-res or missing HD, query mobile API using web_profile_info Android UA endpoint (sometimes bypasses desktop limits)
-  if (!hdPicUrl && savedCookies) {
-    try {
-      const mWebRes = await fetch(
-        `https://i.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`,
-        {
-          headers: {
-            'User-Agent':
-              'Instagram 317.0.0.34.109 Android (33/13; 420dpi; 1080x2400; samsung; SM-G991B; o1s; exynos2100; en_US; 561516249)',
-            'X-IG-App-ID': IG_APP_ID,
-            Cookie: savedCookies,
-          },
-          signal: AbortSignal.timeout(10000),
-        }
-      );
-      diag.mWebApiStatus = mWebRes.status;
-      if (mWebRes.ok) {
-        const u = (await mWebRes.json())?.data?.user;
-        if (u) {
-          userId = u.id || userId;
-          if (!isAnonymousOrInvalidIgAvatar(u.profile_pic_url_hd)) {
-            hdPicUrl = u.profile_pic_url_hd;
-            diag.sourceUsed = 'mobile_web_profile_info';
-          }
-          if (u.full_name) fullName = u.full_name;
-          if (typeof u.is_private === 'boolean') isPrivate = u.is_private;
-        }
-      }
-    } catch (err) {
-      diag.mWebApiError = err.message;
-    }
-  }
-
-  // Step 4: last resort - valid non-placeholder og:image / profile_pic_url
-  if (!hdPicUrl && html) {
-    const hdMatch =
-      html.match(/"hd_profile_pic_url_info"\s*:\s*\{\s*"url"\s*:\s*"([^"]+)"/) ||
-      html.match(/"profile_pic_url_hd"\s*:\s*"([^"]+)"/);
-    const ogImg = html.match(/<meta\s+property="og:image"\s+content="([^"]+)"/i);
-
-    const candidates = [
-      hdMatch?.[1] ? unescapeHtmlAndJson(hdMatch[1]) : null,
-      stdPicUrl,
-      ogImg?.[1] ? unescapeHtmlAndJson(ogImg[1]) : null,
-    ].filter(Boolean);
+    const candidates = [...allHdMatches, stdPicUrl, ogImg].filter(Boolean);
 
     for (const c of candidates) {
       if (!isAnonymousOrInvalidIgAvatar(c)) {
-        hdPicUrl = c;
-        break;
+        if (!hdPicUrl || detectIgAvatarResolution(c).width > detectIgAvatarResolution(hdPicUrl).width) {
+          hdPicUrl = c;
+        }
+        if (detectIgAvatarResolution(hdPicUrl).isTrueHd) break;
       } else {
         diag.rejectedPlaceholder = true;
       }
@@ -633,26 +693,57 @@ export async function extractInstagramProfilePicture(targetUrl) {
   };
 }
 
+function isFbSilhouette(url) {
+  if (!url || typeof url !== 'string') return true;
+  return (
+    url.includes('t1.30497-1') ||
+    url.includes('84628273_176159830277856') ||
+    url.includes('static.xx.fbcdn.net/rsrc.php') ||
+    url.includes('fb_icon')
+  );
+}
+
+function measureFbCandidateResolution(url, fallbackW = 0, fallbackH = 0) {
+  if (!url) return { width: 0, height: 0 };
+  // If `ctp=s160x160` or `stp=..._s160x160` is present, Facebook CDN downscales delivery to that small box!
+  const downscale = url.match(/[?&]ctp=s(\d+)x(\d+)/) || url.match(/_s(\d+)x(\d+)/);
+  if (downscale) {
+    return { width: Number(downscale[1]), height: Number(downscale[2]) };
+  }
+  if (fallbackW && fallbackH) {
+    return { width: fallbackW, height: fallbackH };
+  }
+  const orig = url.match(/[?&]cstp=mx(\d+)x(\d+)/);
+  if (orig) {
+    return { width: Number(orig[1]), height: Number(orig[2]) };
+  }
+  return { width: 1080, height: 1080 };
+}
+
 /**
- * Extracts Facebook Profile Picture & Cover Photo (even for Locked Facebook Profiles! حساب مقفل)
+ * Extracts TRUE Full-Resolution Facebook Profile Picture & Cover Photo
+ * Works EVEN FOR LOCKED FACEBOOK PROFILES (حساب مقفل Locked) at full 1080p-2048p!
  */
 export async function extractFacebookProfilePicture(targetUrl) {
   const cookieHeader = getCookieHeaderForDomain('facebook');
   const u = new URL(targetUrl);
 
-  // Check if numeric ID is already in profile.php?id=...
+  // Check if numeric ID is already in profile.php?id=... or share/numeric path
   let userId = u.searchParams.get('id');
   const pathClean = u.pathname.replace(/^\/+|\/+$/g, '');
   if (!userId && /^\d{6,}$/.test(pathClean)) {
     userId = pathClean;
   }
 
-  let profileName = pathClean || userId || 'مستخدم فيسبوك';
+  let profileName = '';
   let isLocked = false;
+  let origWidth = 0;
+  let origHeight = 0;
   const candidateImages = [];
   let coverUrl = null;
+  const diag = { targetUrl, userId: userId || null, isLocked: false, sources: [] };
 
-  // Fetch public Facebook profile page to extract numeric userID, locked status, and highest-res public avatar URIs
+  // Step 1: Fetch Facebook profile page to extract numeric userID, real owner name, locked status, and original cstp dimensions
   try {
     const res = await fetch(targetUrl, {
       redirect: 'follow',
@@ -667,8 +758,19 @@ export async function extractFacebookProfilePicture(targetUrl) {
       },
       signal: AbortSignal.timeout(15000),
     });
+    diag.pageStatus = res.status;
 
     if (res.ok) {
+      // Also check final redirected URL for profile.php?id=...
+      try {
+        const finalU = new URL(res.url);
+        if (!userId && finalU.searchParams.get('id')) {
+          userId = finalU.searchParams.get('id');
+        }
+      } catch {
+        // ignore
+      }
+
       const html = await res.text();
 
       // Detect Locked Profile status ("قام بقفل ملفه الشخصي" / "locked his/her profile" / is_profile_locked)
@@ -681,39 +783,94 @@ export async function extractFacebookProfilePicture(targetUrl) {
         html.includes('بقفل ملفها الشخصي')
       ) {
         isLocked = true;
+        diag.isLocked = true;
       }
 
-      // Extract numeric userID from multiple possible Facebook meta & Relay JSON locations
+      // Extract numeric userID of the PROFILE OWNER (never the viewer's c_user!)
       const idMatch =
-        html.match(/fb:\/\/profile\/(\d{5,})/) ||
-        html.match(/"userID"\s*:\s*"(\d{5,})"/) ||
+        html.match(/"selectedID"\s*:\s*"(\d{5,})"/) ||
         html.match(/"profile_owner"\s*:\s*\{\s*"id"\s*:\s*"(\d{5,})"/) ||
+        html.match(/"userID"\s*:\s*"(\d{5,})"/) ||
+        html.match(/fb:\/\/profile\/(\d{5,})/) ||
         html.match(/"entity_id"\s*:\s*"(\d{5,})"/) ||
         html.match(/"delegate_page_id"\s*:\s*"(\d{5,})"/);
 
       if (!userId && idMatch?.[1]) {
         userId = idMatch[1];
       }
+      diag.userId = userId || null;
 
-      const titleMatch =
-        html.match(/<meta\s+property="og:title"\s+content="([^"]+)"/i) ||
-        html.match(/<title>([^<]+)<\/title>/i);
-      if (titleMatch?.[1]) {
-        const cleanedTitle = unescapeHtmlAndJson(titleMatch[1])
-          .replace(/\s*\|\s*Facebook.*$/i, '')
-          .replace(/\s*-\s*فيسبوك.*$/i, '')
-          .trim();
-        if (cleanedTitle && !cleanedTitle.toLowerCase().includes('log in')) {
-          profileName = cleanedTitle;
+      // Extract REAL profile owner name bound to userId in Relay JSON (fixes "<title>Facebook</title>" on logged-in / locked profiles!)
+      if (userId) {
+        const uidNameMatch =
+          html.match(new RegExp(`"id"\\s*:\\s*"${userId}"[^{}]{0,220}?"name"\\s*:\\s*"([^"]+)"`)) ||
+          html.match(new RegExp(`"name"\\s*:\\s*"([^"]+)"[^{}]{0,220}?"id"\\s*:\\s*"${userId}"`));
+        if (uidNameMatch?.[1]) {
+          try {
+            profileName = JSON.parse(`"${uidNameMatch[1]}"`).trim();
+          } catch {
+            profileName = unescapeHtmlAndJson(uidNameMatch[1]).trim();
+          }
         }
       }
 
-      const nameJsonMatch = html.match(/"name"\s*:\s*"([^"]+)"\s*,\s*"profile_url"/);
-      if (nameJsonMatch?.[1]) {
-        profileName = unescapeHtmlAndJson(nameJsonMatch[1]);
+      if (!profileName) {
+        const nameJsonMatch = html.match(/"name"\s*:\s*"([^"]+)"\s*,\s*"profile_url"/);
+        if (nameJsonMatch?.[1]) {
+          profileName = unescapeHtmlAndJson(nameJsonMatch[1]).trim();
+        }
       }
 
-      // Follow profilePhoto fbid page if available to unlock full uncompressed 2K resolution (t39.30808-6)!
+      if (!profileName) {
+        const titleMatch =
+          html.match(/<meta\s+property="og:title"\s+content="([^"]+)"/i) ||
+          html.match(/<title>([^<]+)<\/title>/i);
+        if (titleMatch?.[1]) {
+          const cleanedTitle = unescapeHtmlAndJson(titleMatch[1])
+            .replace(/^\(\d+\)\s*/, '')
+            .replace(/\s*\|\s*Facebook.*$/i, '')
+            .replace(/\s*-\s*Facebook.*$/i, '')
+            .replace(/\s*-\s*فيسبوك.*$/i, '')
+            .trim();
+          if (
+            cleanedTitle &&
+            !['facebook', 'فيسبوك', 'log in or sign up'].includes(cleanedTitle.toLowerCase()) &&
+            !cleanedTitle.toLowerCase().includes('log in')
+          ) {
+            profileName = cleanedTitle;
+          }
+        }
+      }
+
+      // Extract original upload dimensions from profilePicLarge `cstp=mxWIDTHxHEIGHT`
+      const largePicMatches = [
+        ...html.matchAll(/"profilePicLarge"\s*:\s*\{\s*"uri"\s*:\s*"([^"]+)"/g),
+        ...html.matchAll(/"profilePicMedium"\s*:\s*\{\s*"uri"\s*:\s*"([^"]+)"/g),
+        ...html.matchAll(/"profilePic160"\s*:\s*\{\s*"uri"\s*:\s*"([^"]+)"/g),
+      ];
+
+      for (const m of largePicMatches) {
+        const uri = unescapeHtmlAndJson(m[1]);
+        if (uri.startsWith('http') && !isFbSilhouette(uri)) {
+          const cstp = uri.match(/[?&]cstp=mx(\d+)x(\d+)/);
+          if (cstp && !origWidth) {
+            origWidth = Number(cstp[1]);
+            origHeight = Number(cstp[2]);
+          }
+          const dims = measureFbCandidateResolution(uri);
+          candidateImages.push({
+            url: uri,
+            width: dims.width,
+            height: dims.height,
+            label:
+              dims.width >= 720
+                ? `صورة البروفايل عالية الدقة (${dims.width}×${dims.height} HD)`
+                : `صورة البروفايل المصغرة (${dims.width}×${dims.height})`,
+          });
+        }
+      }
+
+      // Follow profilePhoto fbid page if available (unlocked profiles) for full uncompressed t39.30808-6 JPEG!
       const profilePhotoLink = html.match(/"profilePhoto"\s*:\s*\{\s*"url"\s*:\s*"([^"]*fbid=\d+[^"]*)"/);
       if (profilePhotoLink?.[1]) {
         try {
@@ -731,43 +888,44 @@ export async function extractFacebookProfilePicture(targetUrl) {
           if (pRes.ok) {
             const pHtml = await pRes.text();
             const fullMatches = [
-              ...pHtml.matchAll(/"image"\s*:\s*\{\s*"uri"\s*:\s*"(https:[^"]+fbcdn\.net[^"]+)"\s*,\s*"width"\s*:\s*(\d+)\s*,\s*"height"\s*:\s*(\d+)/g),
+              ...pHtml.matchAll(
+                /"image"\s*:\s*\{\s*"uri"\s*:\s*"(https:[^"]+fbcdn\.net[^"]+)"\s*,\s*"width"\s*:\s*(\d+)\s*,\s*"height"\s*:\s*(\d+)/g
+              ),
             ];
             if (fullMatches.length > 0) {
               fullMatches.sort((a, b) => Number(b[2]) - Number(a[2]));
               const best = fullMatches[0];
-              candidateImages.unshift({
+              const w = Number(best[2]);
+              const h = Number(best[3]);
+              if (w > origWidth) {
+                origWidth = w;
+                origHeight = h;
+              }
+              candidateImages.push({
                 url: unescapeHtmlAndJson(best[1]),
-                width: Number(best[2]),
-                height: Number(best[3]),
-                label: `صورة البروفايل الأصلية كاملة الدقة (${best[2]}×${best[3]} Full HD)`,
+                width: w,
+                height: h,
+                label: `صورة البروفايل الأصلية كاملة الدقة (${w}×${h} Full HD)`,
               });
+              diag.sources.push('photo_fbid_page');
             }
           }
         } catch {
-          // Continue with standard candidates
-        }
-      }
-
-      // Extract high-resolution Relay profilePicLarge / profilePicMedium / og:image
-      const largePicMatches = [
-        ...html.matchAll(/"profilePicLarge"\s*:\s*\{\s*"uri"\s*:\s*"([^"]+)"/g),
-        ...html.matchAll(/"profilePic160"\s*:\s*\{\s*"uri"\s*:\s*"([^"]+)"/g),
-        ...html.matchAll(/"profile_picture"\s*:\s*\{\s*"uri"\s*:\s*"([^"]+)"/g),
-      ];
-
-      for (const m of largePicMatches) {
-        const uri = unescapeHtmlAndJson(m[1]);
-        if (uri.startsWith('http')) {
-          candidateImages.push({ url: uri, label: 'صورة البروفايل عالية الدقة (HD)' });
+          // Continue with Graph API HD unlock
         }
       }
 
       const ogImg = html.match(/<meta\s+property="og:image"\s+content="([^"]+)"/i);
       if (ogImg?.[1]) {
         const uri = unescapeHtmlAndJson(ogImg[1]);
-        if (uri.startsWith('http') && !uri.includes('fb_icon')) {
-          candidateImages.push({ url: uri, label: 'صورة البروفايل العامة (OG HD)' });
+        if (uri.startsWith('http') && !isFbSilhouette(uri)) {
+          const dims = measureFbCandidateResolution(uri);
+          candidateImages.push({
+            url: uri,
+            width: dims.width,
+            height: dims.height,
+            label: `صورة البروفايل العامة (${dims.width}×${dims.height})`,
+          });
         }
       }
 
@@ -777,35 +935,47 @@ export async function extractFacebookProfilePicture(targetUrl) {
         if (cUri.startsWith('http')) coverUrl = cUri;
       }
     }
-  } catch {
-    // Continue to Graph API check if userId is known
+  } catch (err) {
+    diag.pageError = err.message;
   }
 
-  // Method 2: Query Facebook Graph public picture endpoint using numeric userId (works even on Locked profiles!)
+  // Step 2: Facebook Graph API 2048x2048 Full-Resolution Uncropped Endpoint!
+  // Unlocks TRUE full-size original profile pictures EVEN ON LOCKED PROFILES (حساب مقفل Locked)!
   if (userId) {
+    const FB_PUBLIC_CLIENT_TOKEN = '6628568379|c1e620fa708a1d5696fb991c1bde5662';
     try {
-      const graphApiUrl = `https://graph.facebook.com/${userId}/picture?width=2048&height=2048&redirect=false`;
+      const graphApiUrl = `https://graph.facebook.com/${userId}/picture?width=2048&height=2048&access_token=${encodeURIComponent(FB_PUBLIC_CLIENT_TOKEN)}&redirect=false`;
       const gRes = await fetch(graphApiUrl, {
         headers: { 'User-Agent': DESKTOP_UA },
         signal: AbortSignal.timeout(10000),
       });
+      diag.graphTokenStatus = gRes.status;
       if (gRes.ok) {
         const gJson = await gRes.json();
-        if (gJson?.data?.url && !gJson.data.is_silhouette) {
-          candidateImages.unshift({
-            url: gJson.data.url,
-            width: gJson.data.width || 1080,
-            height: gJson.data.height || 1080,
-            label: `صورة البروفايل بأعلى دقة متاحة (${gJson.data.width || 'HD'}×${gJson.data.height || 'HD'})`,
+        const directHdUrl = typeof gJson === 'string' ? gJson : gJson?.data?.url;
+        if (directHdUrl && directHdUrl.startsWith('http') && !isFbSilhouette(directHdUrl) && !gJson?.data?.is_silhouette) {
+          const w = origWidth || gJson?.data?.width || 1080;
+          const h = origHeight || gJson?.data?.height || 1080;
+          candidateImages.push({
+            url: directHdUrl,
+            width: w,
+            height: h,
+            isUncroppedFullHd: true,
+            label:
+              origWidth && origHeight
+                ? `صورة البروفايل الأصلية كاملة الدقة (${origWidth}×${origHeight} Full HD)`
+                : 'صورة البروفايل الأصلية كاملة الدقة (Full HD)',
           });
+          diag.sources.push('graph_2048_token');
         }
       }
-    } catch {
-      // Also try large type redirect resolution
+    } catch (err) {
+      diag.graphTokenError = err.message;
     }
 
+    // Secondary Graph redirect check (works for Facebook Pages)
     try {
-      const largeRedirectUrl = `https://graph.facebook.com/${userId}/picture?type=large&width=1080&height=1080`;
+      const largeRedirectUrl = `https://graph.facebook.com/${userId}/picture?type=large&width=2048&height=2048`;
       const headRes = await fetch(largeRedirectUrl, {
         method: 'GET',
         redirect: 'manual',
@@ -813,10 +983,13 @@ export async function extractFacebookProfilePicture(targetUrl) {
         signal: AbortSignal.timeout(8000),
       });
       const loc = headRes.headers.get('location');
-      if (loc && loc.startsWith('http') && !loc.includes('static.xx.fbcdn.net/rsrc.php')) {
+      if (loc && loc.startsWith('http') && !isFbSilhouette(loc)) {
+        const dims = measureFbCandidateResolution(loc, origWidth || 1080, origHeight || 1080);
         candidateImages.push({
           url: loc,
-          label: 'صورة البروفايل المباشرة (Graph CDN)',
+          width: dims.width,
+          height: dims.height,
+          label: `صورة البروفايل المباشرة (${dims.width}×${dims.height})`,
         });
       }
     } catch {
@@ -824,21 +997,48 @@ export async function extractFacebookProfilePicture(targetUrl) {
     }
   }
 
-  // Deduplicate image URLs
+  if (!profileName) {
+    profileName = pathClean && pathClean !== 'profile.php' ? pathClean : userId || 'مستخدم فيسبوك';
+  }
+
+  // Sort HIGHEST resolution first (and prefer uncropped URLs without ctp=s160x160!) BEFORE deduplicating!
+  candidateImages.sort((a, b) => {
+    if (Boolean(a.isUncroppedFullHd) !== Boolean(b.isUncroppedFullHd)) {
+      return a.isUncroppedFullHd ? -1 : 1;
+    }
+    return (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0);
+  });
+
+  // Deduplicate keeping distinct resolution tiers (e.g. Full HD 1638x1653 + quick 160x160 thumbnail if different)
   const uniqueImages = [];
-  const seen = new Set();
+  const seenUrls = new Set();
   for (const item of candidateImages) {
-    const cleanKey = item.url.split('?')[0];
-    if (!seen.has(cleanKey)) {
-      seen.add(cleanKey);
+    const dedupKey = `${item.url.split('?')[0]}_${item.width || 0}x${item.height || 0}`;
+    if (!seenUrls.has(dedupKey)) {
+      seenUrls.add(dedupKey);
       uniqueImages.push(item);
     }
   }
 
   if (!uniqueImages.length) {
+    logError('facebook_profile', `Failed to extract Facebook avatar for ${targetUrl}`, {
+      url: targetUrl,
+      mode: 'profile',
+      platform: 'facebook',
+      details: diag,
+    });
     throw new Error(
-      'تعذر استخراج صورة بروفايل فيسبوك من هذا الرابط. جرب نسخ رابط الحساب المباشر (أو الرابط الذي يحتوي على profile.php?id=...) أو أضف كوكيز فيسبوك في إعدادات السيرفر.'
+      'تعذر استخراج صورة بروفايل فيسبوك من هذا الرابط. جرب نسخ رابط الحساب المباشر (أو الرابط الذي يحتوي على profile.php?id=...) أو تأكد من صلاحية كوكيز فيسبوك في لوحة /admin.'
     );
+  }
+
+  if ((uniqueImages[0].width || 0) < 400) {
+    logWarn('facebook_profile', `Low-res (${uniqueImages[0].width}x${uniqueImages[0].height}) Facebook avatar for ${profileName}`, {
+      url: targetUrl,
+      mode: 'profile',
+      platform: 'facebook',
+      details: diag,
+    });
   }
 
   const items = [
