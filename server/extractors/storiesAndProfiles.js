@@ -290,10 +290,15 @@ export async function extractInstagramProfilePicture(targetUrl) {
       html = await pageRes.text();
       lsd = html.match(/"LSD",\[\],\{"token":"([^"]+)"\}/)?.[1] || '';
 
+      // Logged-out AND logged-in Instagram profile HTML userID locations
       const pkMatch =
         html.match(/"xig_user_by_username"\s*:\s*\{\s*"pk"\s*:\s*"(\d+)"/) ||
-        html.match(/"profilePage_(\d+)"/) ||
-        html.match(/"profile_id"\s*:\s*"(\d+)"/);
+        html.match(/"page_id"\s*:\s*"profilePage_(\d+)"/) ||
+        html.match(/profilePage_(\d+)/) ||
+        html.match(/"profile_id"\s*:\s*"(\d+)"/) ||
+        html.match(/"target_id"\s*:\s*"(\d+)"/) ||
+        html.match(/"user_id"\s*:\s*"(\d+)"/) ||
+        html.match(/"props"\s*:\s*\{\s*"id"\s*:\s*"(\d{5,})"/);
       if (pkMatch?.[1]) userId = pkMatch[1];
 
       const xigIdx = html.indexOf('"xig_user_by_username"');
@@ -320,8 +325,9 @@ export async function extractInstagramProfilePicture(targetUrl) {
     }
   }
 
-  // Step 1b: logged-in session -> web_profile_info API (works from datacenter IPs when a real session exists)
+  // Step 1b: logged-in session -> web_profile_info API with full same-origin CSRF headers
   if (savedCookies && (!userId || !hdPicUrl)) {
+    const apiCsrf = savedCookies.match(/csrftoken=([^;]+)/)?.[1] || csrf || '';
     try {
       const apiRes = await fetch(
         `https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`,
@@ -329,9 +335,16 @@ export async function extractInstagramProfilePicture(targetUrl) {
           headers: {
             'User-Agent': DESKTOP_UA,
             'X-IG-App-ID': IG_APP_ID,
+            'X-CSRFToken': apiCsrf,
+            'X-ASBD-ID': '129477',
+            'X-IG-WWW-Claim': '0',
             'X-Requested-With': 'XMLHttpRequest',
             Referer: `https://www.instagram.com/${username}/`,
-            Accept: 'application/json',
+            Origin: 'https://www.instagram.com',
+            'Sec-Fetch-Dest': 'empty',
+            'Sec-Fetch-Mode': 'cors',
+            'Sec-Fetch-Site': 'same-origin',
+            Accept: '*/*',
             Cookie: savedCookies,
           },
           signal: AbortSignal.timeout(12000),
@@ -347,6 +360,7 @@ export async function extractInstagramProfilePicture(targetUrl) {
           fullName = u.full_name || fullName;
           bio = u.biography || bio;
           isPrivate = Boolean(u.is_private);
+          diag.sourceUsed = 'web_profile_info';
         }
       }
     } catch (err) {
@@ -354,8 +368,77 @@ export async function extractInstagramProfilePicture(targetUrl) {
     }
   }
 
-  // Step 2: Relay GraphQL (TRUE 1080x1080 hd_profile_pic_url_info) - needs the LSD token from the page
-  if (userId && lsd) {
+  // Step 1c: If still missing userId, try Instagram search API (with session)
+  if (!userId && savedCookies) {
+    try {
+      const apiCsrf = savedCookies.match(/csrftoken=([^;]+)/)?.[1] || csrf || '';
+      const sRes = await fetch(
+        `https://www.instagram.com/api/v1/web/search/topsearch/?context=blended&query=${encodeURIComponent(username)}&include_reel=false`,
+        {
+          headers: {
+            'User-Agent': DESKTOP_UA,
+            'X-IG-App-ID': IG_APP_ID,
+            'X-CSRFToken': apiCsrf,
+            'X-ASBD-ID': '129477',
+            Referer: 'https://www.instagram.com/',
+            Accept: '*/*',
+            Cookie: savedCookies,
+          },
+          signal: AbortSignal.timeout(10000),
+        }
+      );
+      diag.searchStatus = sRes.status;
+      if (sRes.ok) {
+        const sJson = await sRes.json();
+        const hit = (sJson?.users || []).find(
+          (item) => String(item?.user?.username || '').toLowerCase() === username.toLowerCase()
+        )?.user;
+        if (hit) {
+          userId = String(hit.pk || hit.id || '');
+          fullName = hit.full_name || fullName;
+          isPrivate = Boolean(hit.is_private);
+          if (!stdPicUrl && !isAnonymousOrInvalidIgAvatar(hit.profile_pic_url)) {
+            stdPicUrl = hit.profile_pic_url;
+          }
+        }
+      }
+    } catch (err) {
+      diag.searchError = err.message;
+    }
+  }
+
+  // Step 2: authenticated mobile API (i.instagram.com/api/v1/users/{id}/info/) - returns true uncompressed 1080x1080!
+  if (!hdPicUrl && userId && savedCookies) {
+    try {
+      const infoRes = await fetch(`https://i.instagram.com/api/v1/users/${userId}/info/`, {
+        headers: {
+          'User-Agent':
+            'Instagram 317.0.0.34.109 Android (33/13; 420dpi; 1080x2400; samsung; SM-G991B; o1s; exynos2100; en_US; 561516249)',
+          'X-IG-App-ID': IG_APP_ID,
+          Cookie: savedCookies,
+        },
+        signal: AbortSignal.timeout(10000),
+      });
+      diag.mobileApiStatus = infoRes.status;
+      if (infoRes.ok) {
+        const infoJson = await infoRes.json();
+        const bestHd =
+          infoJson?.user?.hd_profile_pic_url_info?.url ||
+          infoJson?.user?.hd_profile_pic_versions?.slice(-1)?.[0]?.url;
+        if (bestHd && !isAnonymousOrInvalidIgAvatar(bestHd)) {
+          hdPicUrl = bestHd;
+          diag.sourceUsed = 'mobile_users_info';
+        }
+        if (infoJson?.user?.full_name) fullName = infoJson.user.full_name;
+        if (typeof infoJson?.user?.is_private === 'boolean') isPrivate = infoJson.user.is_private;
+      }
+    } catch (err) {
+      diag.mobileApiError = err.message;
+    }
+  }
+
+  // Step 3: Relay GraphQL (TRUE 1080x1080 hd_profile_pic_url_info) - tries with session first, then anon if needed
+  if (!hdPicUrl && userId && lsd) {
     try {
       let gqlJson = await queryIgRelayHdProfile(username, userId, lsd, csrf, mergedCookies);
 
@@ -377,6 +460,7 @@ export async function extractInstagramProfilePicture(targetUrl) {
           gqlUser.profile_pic_url;
         if (bestHd && !isAnonymousOrInvalidIgAvatar(bestHd)) {
           hdPicUrl = bestHd;
+          diag.sourceUsed = 'relay_graphql';
         } else if (bestHd) {
           diag.rejectedPlaceholder = true;
         }
@@ -392,28 +476,36 @@ export async function extractInstagramProfilePicture(targetUrl) {
     }
   }
 
-  // Step 3: authenticated mobile API (uncompressed HD) when a real session exists
-  if (!hdPicUrl && userId && savedCookies) {
+  // Step 3b: If still only low-res or missing HD, query mobile API using web_profile_info Android UA endpoint (sometimes bypasses desktop limits)
+  if (!hdPicUrl && savedCookies) {
     try {
-      const infoRes = await fetch(`https://i.instagram.com/api/v1/users/${userId}/info/`, {
-        headers: {
-          'User-Agent':
-            'Instagram 317.0.0.34.109 Android (33/13; 420dpi; 1080x2400; samsung; SM-G991B; o1s; exynos2100; en_US; 561516249)',
-          'X-IG-App-ID': IG_APP_ID,
-          Cookie: savedCookies,
-        },
-        signal: AbortSignal.timeout(10000),
-      });
-      diag.mobileApiStatus = infoRes.status;
-      if (infoRes.ok) {
-        const infoJson = await infoRes.json();
-        const bestHd =
-          infoJson?.user?.hd_profile_pic_url_info?.url ||
-          infoJson?.user?.hd_profile_pic_versions?.slice(-1)?.[0]?.url;
-        if (bestHd && !isAnonymousOrInvalidIgAvatar(bestHd)) hdPicUrl = bestHd;
+      const mWebRes = await fetch(
+        `https://i.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`,
+        {
+          headers: {
+            'User-Agent':
+              'Instagram 317.0.0.34.109 Android (33/13; 420dpi; 1080x2400; samsung; SM-G991B; o1s; exynos2100; en_US; 561516249)',
+            'X-IG-App-ID': IG_APP_ID,
+            Cookie: savedCookies,
+          },
+          signal: AbortSignal.timeout(10000),
+        }
+      );
+      diag.mWebApiStatus = mWebRes.status;
+      if (mWebRes.ok) {
+        const u = (await mWebRes.json())?.data?.user;
+        if (u) {
+          userId = u.id || userId;
+          if (!isAnonymousOrInvalidIgAvatar(u.profile_pic_url_hd)) {
+            hdPicUrl = u.profile_pic_url_hd;
+            diag.sourceUsed = 'mobile_web_profile_info';
+          }
+          if (u.full_name) fullName = u.full_name;
+          if (typeof u.is_private === 'boolean') isPrivate = u.is_private;
+        }
       }
     } catch (err) {
-      diag.mobileApiError = err.message;
+      diag.mWebApiError = err.message;
     }
   }
 
@@ -478,7 +570,7 @@ export async function extractInstagramProfilePicture(targetUrl) {
       url: targetUrl,
       mode: 'profile',
       platform: 'instagram',
-      details: diag,
+      details: { ...diag, userId: userId || null, resolvedUrl: hdPicUrl.slice(0, 140) },
     });
   }
 
@@ -528,7 +620,7 @@ export async function extractInstagramProfilePicture(targetUrl) {
       {
         id: `ig_profile_${username}`,
         type: 'image',
-        title: `صورة بروفايل @${username} ${isPrivate ? '(حساب خاص • Full HD)' : '(Full HD)'}`,
+        title: `صورة بروفايل @${username} ${isPrivate ? '(حساب خاص' : '('}${resInfo.isTrueHd ? ' • Full HD)' : ` • ${resInfo.width}×${resInfo.height})`}`,
         thumbnail: hdPicUrl,
         duration: null,
         previewUrl: hdPicUrl,
