@@ -1,0 +1,24 @@
+services:
+  snapflow:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-change_me_strong_password}
+      - ENABLE_IMAGE_PREVIEW_PROXY=${ENABLE_IMAGE_PREVIEW_PROXY:-true}
+      - RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE:-35}
+    volumes:
+      - snapflow_data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+volumes:
+  snapflow_data:
