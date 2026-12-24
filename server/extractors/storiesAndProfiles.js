@@ -1,3 +1,4 @@
+import { extractFacebookStories } from './facebookStories.js';
 import { getCookieHeaderForDomain } from '../utils/cookies.js';
 import { extractWithYtDlp } from '../utils/ytdlp.js';
 
@@ -145,6 +146,37 @@ async function queryIgRelayHdProfile(username, pk, lsd, csrf, cookieStr) {
   return await res.json();
 }
 
+/** Reads a balanced JSON object that starts at the first "{" at/after `from`. */
+function readJsonObjectFrom(str, from) {
+  const start = str.indexOf('{', from);
+  if (start === -1) return null;
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  for (let i = start; i < str.length; i++) {
+    const ch = str[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        try {
+          return JSON.parse(str.slice(start, i + 1));
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Extracts TRUE Uncompressed 1080x1080 Full HD Profile Picture for Instagram
  * Works for BOTH Public and Private accounts even without login!
@@ -155,74 +187,113 @@ export async function extractInstagramProfilePicture(targetUrl) {
     throw new Error('يرجى إدخال رابط بروفايل انستجرام صحيح أو اسم المستخدم.');
   }
 
-  const savedCookies = getCookieHeaderForDomain('instagram');
+  // Only a REAL logged-in session (sessionid) is useful; random browser cookies from another IP can only hurt.
+  const rawSaved = getCookieHeaderForDomain('instagram');
+  const savedCookies = /(?:^|;\s*)sessionid=/.test(rawSaved) ? rawSaved : '';
   let hdPicUrl = null;
   let stdPicUrl = null;
   let fullName = username;
   let bio = '';
   let isPrivate = false;
   let userId = null;
+  const diag = { pageStatus: 0, loginWall: false, apiStatus: 0 };
 
-  // Step 1: Load Instagram profile document to extract numeric user PK, LSD token, CSRF cookie, and preloaded user JSON
-  const pageRes = await fetch(`https://www.instagram.com/${encodeURIComponent(username)}/`, {
-    headers: {
-      'User-Agent': DESKTOP_UA,
-      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-      'Accept-Language': 'en-US,en;q=0.9',
-      'Sec-Fetch-Dest': 'document',
-      'Sec-Fetch-Mode': 'navigate',
-      'Sec-Fetch-Site': 'none',
-      ...(savedCookies ? { Cookie: savedCookies } : {}),
-    },
-    signal: AbortSignal.timeout(14000),
-  });
-
+  // Step 1: Load the profile document (numeric pk, LSD token, CSRF cookie, preloaded user JSON)
   let html = '';
   let mergedCookies = savedCookies || '';
   let csrf = '';
   let lsd = '';
 
-  if (pageRes.ok) {
-    const setCookies = pageRes.headers.getSetCookie ? pageRes.headers.getSetCookie() : [];
-    const freshCookies = setCookies.map((c) => c.split(';')[0]).join('; ');
-    mergedCookies = [savedCookies, freshCookies].filter(Boolean).join('; ');
-    csrf = mergedCookies.match(/csrftoken=([^;]+)/)?.[1] || '';
+  for (const lang of ['en-US,en;q=0.9', 'en-GB,en;q=0.8']) {
+    try {
+      const pageRes = await fetch(`https://www.instagram.com/${encodeURIComponent(username)}/`, {
+        headers: {
+          'User-Agent': DESKTOP_UA,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': lang,
+          'Sec-Fetch-Dest': 'document',
+          'Sec-Fetch-Mode': 'navigate',
+          'Sec-Fetch-Site': 'none',
+          ...(savedCookies ? { Cookie: savedCookies } : {}),
+        },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(14000),
+      });
+      diag.pageStatus = pageRes.status;
+      if (/accounts\/login|challenge/.test(pageRes.url)) diag.loginWall = true;
+      if (!pageRes.ok) continue;
 
-    html = await pageRes.text();
-    lsd = html.match(/"LSD",\[\],\{"token":"([^"]+)"\}/)?.[1] || '';
+      const setCookies = pageRes.headers.getSetCookie ? pageRes.headers.getSetCookie() : [];
+      const freshCookies = setCookies.map((c) => c.split(';')[0]).join('; ');
+      mergedCookies = [savedCookies, freshCookies].filter(Boolean).join('; ');
+      csrf = mergedCookies.match(/csrftoken=([^;]+)/)?.[1] || '';
+      html = await pageRes.text();
+      lsd = html.match(/"LSD",\[\],\{"token":"([^"]+)"\}/)?.[1] || '';
 
-    // Parse embedded xig_user_by_username JSON block if present
-    const xigMatch = html.match(/"xig_user_by_username"\s*:\s*(\{[\s\S]*?\})\s*\}\s*,\s*"extensions"/);
-    if (xigMatch?.[1]) {
-      try {
-        const uData = JSON.parse(xigMatch[1]);
-        userId = uData.pk || userId;
-        stdPicUrl = uData.profile_pic_url || stdPicUrl;
-        fullName = uData.full_name || fullName;
-        bio = uData.biography || bio;
-        isPrivate = Boolean(uData.is_private);
-      } catch {
-        // Fallback to targeted regex extraction below
-      }
-    }
-
-    if (!userId) {
       const pkMatch =
         html.match(/"xig_user_by_username"\s*:\s*\{\s*"pk"\s*:\s*"(\d+)"/) ||
         html.match(/"profilePage_(\d+)"/) ||
         html.match(/"profile_id"\s*:\s*"(\d+)"/);
       if (pkMatch?.[1]) userId = pkMatch[1];
-    }
 
-    if (html.includes('"is_private":true')) isPrivate = true;
+      const xigIdx = html.indexOf('"xig_user_by_username"');
+      if (xigIdx !== -1) {
+        const uData = readJsonObjectFrom(html, xigIdx + '"xig_user_by_username":'.length);
+        if (uData) {
+          userId = uData.pk || userId;
+          stdPicUrl = uData.profile_pic_url || stdPicUrl;
+          fullName = uData.full_name || fullName;
+          bio = uData.biography || bio;
+          isPrivate = Boolean(uData.is_private);
+        }
+      }
+      if (html.includes('"is_private":true')) isPrivate = true;
+      if (userId) break;
+    } catch {
+      // try next variant
+    }
   }
 
-  // Step 2: Query PolarisProfilePageContentQuery Relay GraphQL for TRUE 1080x1080 uncompressed hd_profile_pic_url_info!
+  // Step 1b: logged-in session -> web_profile_info API (works from datacenter IPs when a real session exists)
+  if (savedCookies && (!userId || !hdPicUrl)) {
+    try {
+      const apiRes = await fetch(
+        `https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`,
+        {
+          headers: {
+            'User-Agent': DESKTOP_UA,
+            'X-IG-App-ID': IG_APP_ID,
+            'X-Requested-With': 'XMLHttpRequest',
+            Referer: `https://www.instagram.com/${username}/`,
+            Accept: 'application/json',
+            Cookie: savedCookies,
+          },
+          signal: AbortSignal.timeout(12000),
+        }
+      );
+      diag.apiStatus = apiRes.status;
+      if (apiRes.ok) {
+        const u = (await apiRes.json())?.data?.user;
+        if (u) {
+          userId = u.id || userId;
+          stdPicUrl = u.profile_pic_url || stdPicUrl;
+          hdPicUrl = u.profile_pic_url_hd || hdPicUrl;
+          fullName = u.full_name || fullName;
+          bio = u.biography || bio;
+          isPrivate = Boolean(u.is_private);
+        }
+      }
+    } catch {
+      // continue
+    }
+  }
+
+  // Step 2: Relay GraphQL (TRUE 1080x1080 hd_profile_pic_url_info) - needs the LSD token from the page
   if (userId && lsd) {
     try {
       let gqlJson = await queryIgRelayHdProfile(username, userId, lsd, csrf, mergedCookies);
 
-      // Self-healing: if Instagram rotated doc_id or added a new relayprovider variable, auto-discover & retry once!
+      // Self-healing: if Instagram rotated doc_id or added a new relayprovider variable, auto-discover & retry once
       const missingVar = gqlJson?.errors?.some((e) =>
         String(e.message || '').includes('missing_required_variable_value')
       );
@@ -248,8 +319,8 @@ export async function extractInstagramProfilePicture(targetUrl) {
     }
   }
 
-  // Step 3: Optional authenticated mobile API fallback if server cookies are configured
-  if (!hdPicUrl && userId && savedCookies) {
+  // Step 3: authenticated mobile API (uncompressed HD) when a real session exists
+  if (userId && savedCookies) {
     try {
       const infoRes = await fetch(`https://i.instagram.com/api/v1/users/${userId}/info/`, {
         headers: {
@@ -272,7 +343,7 @@ export async function extractInstagramProfilePicture(targetUrl) {
     }
   }
 
-  // Step 4: Last-resort fallback to standard profile_pic_url / og:image if account has no HD version
+  // Step 4: last resort - whatever the page exposes (og:image / profile_pic_url)
   if (!hdPicUrl && html) {
     const hdMatch =
       html.match(/"hd_profile_pic_url_info"\s*:\s*\{\s*"url"\s*:\s*"([^"]+)"/) ||
@@ -289,7 +360,19 @@ export async function extractInstagramProfilePicture(targetUrl) {
   }
 
   if (!hdPicUrl) {
-    throw new Error('تعذر العثور على هذا الحساب على انستجرام. تأكد من كتابة اسم المستخدم بشكل صحيح.');
+    if (diag.loginWall || [401, 403, 429].includes(diag.pageStatus) || (diag.pageStatus === 200 && !html)) {
+      throw new Error(
+        'انستجرام يرفض الطلبات القادمة من عنوان IP السيرفر (سيرفرات الاستضافة غالباً محجوبة). الحل: أضف كوكيز حساب انستجرام مسجَّل الدخول (تحتوي sessionid) من زر (إعدادات السيرفر).'
+      );
+    }
+    if (diag.pageStatus === 404 || (diag.pageStatus === 200 && html && lsd && !userId)) {
+      throw new Error('لم يتم العثور على هذا الحساب على انستجرام. تأكد من كتابة اسم المستخدم بشكل صحيح.');
+    }
+    throw new Error(
+      savedCookies
+        ? 'تعذر قراءة صورة هذا الحساب حالياً. قد تكون جلسة انستجرام المحفوظة منتهية، حدّث الكوكيز من (إعدادات السيرفر).'
+        : 'تعذر قراءة صفحة هذا الحساب من السيرفر (قد يكون IP السيرفر محجوباً). أضف كوكيز حساب انستجرام مسجَّل الدخول (sessionid) من (إعدادات السيرفر).'
+    );
   }
 
   const isTrueHd = !hdPicUrl.includes('s150x150') && !hdPicUrl.includes('s320x320');
@@ -903,204 +986,9 @@ export async function extractAnonymousStories(targetUrl, platformInfo) {
     }
   }
 
-  // 2. Facebook Anonymous Stories (resolves real story_bucket ID from profile URLs like facebook.com/mahmoud.ashraf.98434!)
+  // 2. Facebook stories (session-based extractor: resolves story_bucket id, then reads every story permalink)
   if (platform === 'facebook') {
-    const cookieHeader = getCookieHeaderForDomain('facebook');
-    let fbStoryUrl = targetUrl;
-    const u = new URL(targetUrl);
-
-    // When user pastes a profile URL (e.g. facebook.com/mahmoud.ashraf.98434), resolve the real numeric story_bucket ID first!
-    if (!u.pathname.includes('/stories/')) {
-      try {
-        const profRes = await fetch(targetUrl, {
-          redirect: 'follow',
-          headers: {
-            'User-Agent': DESKTOP_UA,
-            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Accept-Language': 'ar,en-US;q=0.9,en;q=0.8',
-            'Sec-Fetch-Dest': 'document',
-            'Sec-Fetch-Mode': 'navigate',
-            ...(cookieHeader ? { Cookie: cookieHeader } : {}),
-          },
-          signal: AbortSignal.timeout(14000),
-        });
-
-        if (profRes.ok) {
-          const profHtml = await profRes.text();
-          const emptyBucket = profHtml.includes('"story_bucket":{"nodes":[]}');
-          const bucketMatch = profHtml.match(/"story_bucket"\s*:\s*\{\s*"nodes"\s*:\s*\[\s*\{[^}]*"id"\s*:\s*"(\d+)"/);
-
-          if (emptyBucket && !bucketMatch) {
-            throw new Error('لا توجد أي ستوريهات عامة نشطة حالياً لهذا الحساب على فيسبوك.');
-          }
-
-          if (bucketMatch?.[1]) {
-            fbStoryUrl = `https://www.facebook.com/stories/${bucketMatch[1]}/`;
-          } else {
-            const uidMatch =
-              profHtml.match(/fb:\/\/profile\/(\d+)/) ||
-              profHtml.match(/"userID"\s*:\s*"(\d+)"/) ||
-              profHtml.match(/"entity_id"\s*:\s*"(\d+)"/);
-            if (uidMatch?.[1]) {
-              fbStoryUrl = `https://www.facebook.com/stories/${uidMatch[1]}/`;
-            }
-          }
-        }
-      } catch (profErr) {
-        if (profErr.message.includes('لا توجد')) throw profErr;
-      }
-    }
-
-    // Try direct Facebook Story Relay Parser first
-    try {
-      const res = await fetch(fbStoryUrl, {
-        redirect: 'follow',
-        headers: {
-          'User-Agent': DESKTOP_UA,
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'ar,en-US;q=0.9,en;q=0.8',
-          'Sec-Fetch-Mode': 'navigate',
-          ...(cookieHeader ? { Cookie: cookieHeader } : {}),
-        },
-        signal: AbortSignal.timeout(16000),
-      });
-
-      if (res.ok) {
-        const html = await res.text();
-        const items = [];
-        const seen = new Set();
-
-        // Extract HD/SD story videos from Relay JSON payload
-        const videoBlocks = [
-          ...html.matchAll(
-            /"playable_url_quality_hd"\s*:\s*"([^"]+)"[\s\S]{0,300}?"playable_url"\s*:\s*"([^"]+)"/g
-          ),
-          ...html.matchAll(/"browser_native_hd_url"\s*:\s*"([^"]+)"/g),
-          ...html.matchAll(/"playable_url"\s*:\s*"([^"]+)"/g),
-        ];
-
-        for (const m of videoBlocks) {
-          const hdUrl = unescapeHtmlAndJson(m[1]);
-          if (hdUrl && hdUrl.startsWith('http') && !seen.has(hdUrl.split('?')[0])) {
-            seen.add(hdUrl.split('?')[0]);
-            const formats = [
-              {
-                id: 'fb_story_hd',
-                url: hdUrl,
-                ext: 'mp4',
-                height: 1920,
-                width: 1080,
-                hasVideo: true,
-                hasAudio: true,
-                isProgressive: true,
-                label: 'فيديو ستوري فيسبوك (HD MP4 • مجهول الهوية)',
-              },
-            ];
-            if (m[2] && m[2] !== 'null') {
-              const sdUrl = unescapeHtmlAndJson(m[2]);
-              if (sdUrl.startsWith('http')) {
-                formats.push({
-                  id: 'fb_story_sd',
-                  url: sdUrl,
-                  ext: 'mp4',
-                  height: 854,
-                  width: 480,
-                  hasVideo: true,
-                  hasAudio: true,
-                  isProgressive: true,
-                  label: 'فيديو ستوري فيسبوك (SD MP4)',
-                });
-              }
-            }
-            items.push({
-              id: `fb_story_v_${items.length + 1}`,
-              type: 'video',
-              title: `ستوري فيسبوك #${items.length + 1} (فيديو)`,
-              thumbnail: null,
-              duration: null,
-              previewUrl: hdUrl,
-              formats,
-            });
-          }
-        }
-
-        // Extract story images inside StoryAttachment / StoryCard photo nodes
-        const photoMatches = [
-          ...html.matchAll(/"__typename"\s*:\s*"Photo"[\s\S]{0,600}?"image"\s*:\s*\{\s*"uri"\s*:\s*"([^"]+)"/g),
-          ...html.matchAll(/"story_card_info"[\s\S]{0,1200}?"uri"\s*:\s*"(https:[^"]+fbcdn\.net[^"]+)"/g),
-        ];
-
-        for (const pm of photoMatches) {
-          const imgUrl = unescapeHtmlAndJson(pm[1]);
-          if (
-            imgUrl.startsWith('http') &&
-            !imgUrl.includes('p50x50') &&
-            !imgUrl.includes('p100x100') &&
-            !imgUrl.includes('s160x160') &&
-            !seen.has(imgUrl.split('?')[0])
-          ) {
-            seen.add(imgUrl.split('?')[0]);
-            items.push({
-              id: `fb_story_img_${items.length + 1}`,
-              type: 'image',
-              title: `ستوري فيسبوك #${items.length + 1} (صورة)`,
-              thumbnail: imgUrl,
-              duration: null,
-              previewUrl: imgUrl,
-              formats: [
-                {
-                  id: 'fb_story_jpg',
-                  url: imgUrl,
-                  ext: 'jpg',
-                  height: 1920,
-                  width: 1080,
-                  hasVideo: false,
-                  hasAudio: false,
-                  isProgressive: true,
-                  label: 'صورة ستوري فيسبوك الأصلية (HD JPG • مجهول الهوية)',
-                },
-              ],
-            });
-          }
-        }
-
-        if (items.length > 0) {
-          return {
-            platform: 'facebook',
-            platformLabel: 'ستوري فيسبوك (مجهول الهوية)',
-            contentType: 'story',
-            isAnonymous: true,
-            title: `ستوري فيسبوك (${items.length} قصة مستخرجة بشكل مجهول)`,
-            description: 'تم استخراج الاستوري بشكل مجهول تماماً بدون تسجيل مشاهدة باسمك.',
-            author: 'Facebook Story',
-            thumbnail: items[0].thumbnail || items[0].previewUrl,
-            items,
-          };
-        }
-      }
-    } catch {
-      // Fallback to yt-dlp
-    }
-
-    try {
-      const ytdlpRes = await extractWithYtDlp(fbStoryUrl, {
-        platformLabel: 'ستوري فيسبوك',
-        maxItems: 30,
-      });
-      return {
-        ...ytdlpRes,
-        platform: 'facebook',
-        platformLabel: 'ستوري فيسبوك (مجهول الهوية)',
-        contentType: 'story',
-        isAnonymous: true,
-      };
-    } catch {
-      throw new Error(
-        cookieHeader
-          ? 'لم يتم العثور على ستوري عام نشط لهذا الحساب على فيسبوك، أو أن الاستوري مخصص للأصدقاء فقط.'
-          : 'مطلوب إعداد لمرة واحدة فقط: فيسبوك يمنع فتح القصص بدون جلسة؛ ضع ملف Cookies لحساب فيسبوك ثانوي (وهمي) مرة واحدة فقط في زر (إعدادات السيرفر) بالأعلى، وسيعمل الموقع تلقائياً لشهور لك ولكل الزوار بدون تكرار!'
-      );
-    }
+    return await extractFacebookStories(targetUrl);
   }
 
   // 3. TikTok or other platform stories

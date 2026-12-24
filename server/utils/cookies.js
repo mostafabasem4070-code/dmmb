@@ -119,9 +119,21 @@ export function getCookiesStatus() {
     }
   }
   const stat = fs.statSync(filePath);
+  const names = { instagram: new Set(), facebook: new Set(), youtube: new Set() };
+  for (const [key, line] of entries.entries()) {
+    const group = detectPlatformGroup(key.split('|')[0]);
+    if (names[group]) names[group].add(line.replace(/^#HttpOnly_/, '').split('\t')[5]);
+  }
+  // A platform counts as "logged in" only if it has its real session cookies
+  const sessions = {
+    instagram: names.instagram.has('sessionid'),
+    facebook: names.facebook.has('c_user') && names.facebook.has('xs'),
+    youtube: names.youtube.has('SID') || names.youtube.has('__Secure-3PSID') || names.youtube.has('LOGIN_INFO'),
+  };
   return {
     active: entries.size > 0,
     domains: Array.from(domains),
+    sessions,
     updatedAt: stat.mtime.toISOString(),
   };
 }

@@ -193,8 +193,9 @@ export function normalizeProfileOrStoryInput(input, platformHint = 'instagram', 
   }
 
   if (platformHint === 'facebook') {
-    return targetMode === 'story'
-      ? `https://www.facebook.com/stories/${cleanUser}`
+    // For stories we resolve the real story bucket from the profile page (a username is not a valid /stories/ id)
+    return /^\d{6,}$/.test(cleanUser)
+      ? `https://www.facebook.com/profile.php?id=${cleanUser}`
       : `https://www.facebook.com/${cleanUser}`;
   }
   if (platformHint === 'tiktok') {

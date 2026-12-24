@@ -160,6 +160,31 @@ export default function CookieModal({ isOpen, onClose, cookieStatus, onRefreshSt
             </p>
           </div>
 
+          {cookieStatus?.active && cookieStatus?.sessions && (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              {[
+                ['facebook', 'فيسبوك (c_user + xs)'],
+                ['instagram', 'انستجرام (sessionid)'],
+                ['youtube', 'يوتيوب (SID)'],
+              ].map(([key, label]) => {
+                const ok = cookieStatus.sessions[key];
+                return (
+                  <div
+                    key={key}
+                    className={`px-3 py-2 rounded-xl text-[11px] font-bold border ${
+                      ok
+                        ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20'
+                        : 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/25'
+                    }`}
+                  >
+                    {ok ? '✓ جلسة مسجَّلة: ' : '✗ بدون جلسة: '}
+                    {label}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           {!cookieStatus?.passwordConfigured && (
             <div className="flex items-start gap-2.5 p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/25 text-amber-700 dark:text-amber-300 text-xs">
               <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
