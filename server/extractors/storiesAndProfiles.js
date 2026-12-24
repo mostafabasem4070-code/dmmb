@@ -144,7 +144,10 @@ async function queryIgRelayHdProfile(username, pk, lsd, csrf, cookieStr) {
   });
 
   if (!res.ok) return null;
-  return await res.json();
+  const rawText = await res.text();
+  // Strip Meta's anti-JSON-hijacking prefix ("for (;;);") returned on logged-in GraphQL responses!
+  const cleanText = rawText.replace(/^\s*for\s*\(\s*;\s*;\s*\)\s*;\s*/, '').trim();
+  return JSON.parse(cleanText);
 }
 
 /**
@@ -325,7 +328,46 @@ export async function extractInstagramProfilePicture(targetUrl) {
     }
   }
 
-  // Step 1b: logged-in session -> web_profile_info API with full same-origin CSRF headers
+  // Step 2: Relay GraphQL (TRUE 1080x1080 hd_profile_pic_url_info) — fast & avoids /api/v1/ 429 rate-limits on VPS!
+  if (!hdPicUrl && userId && lsd) {
+    try {
+      let gqlJson = await queryIgRelayHdProfile(username, userId, lsd, csrf, mergedCookies);
+
+      // Self-healing: if Instagram rotated doc_id or added a new relayprovider variable, auto-discover & retry once
+      const missingVar = gqlJson?.errors?.some((e) =>
+        String(e.message || '').includes('missing_required_variable_value')
+      );
+      if ((!gqlJson?.data?.user?.hd_profile_pic_url_info?.url || missingVar) && html) {
+        await refreshIgProfileRelaySignature(html);
+        gqlJson = await queryIgRelayHdProfile(username, userId, lsd, csrf, mergedCookies);
+      }
+
+      diag.gqlStatus = gqlJson?.data?.user ? 'ok' : (gqlJson?.errors?.[0]?.message || 'empty');
+      const gqlUser = gqlJson?.data?.user;
+      if (gqlUser) {
+        const bestHd =
+          gqlUser.hd_profile_pic_url_info?.url ||
+          gqlUser.hd_profile_pic_versions?.slice(-1)?.[0]?.url ||
+          gqlUser.profile_pic_url;
+        if (bestHd && !isAnonymousOrInvalidIgAvatar(bestHd)) {
+          hdPicUrl = bestHd;
+          diag.sourceUsed = 'relay_graphql';
+        } else if (bestHd) {
+          diag.rejectedPlaceholder = true;
+        }
+        if (gqlUser.profile_pic_url && !stdPicUrl && !isAnonymousOrInvalidIgAvatar(gqlUser.profile_pic_url)) {
+          stdPicUrl = gqlUser.profile_pic_url;
+        }
+        if (gqlUser.full_name) fullName = gqlUser.full_name;
+        if (gqlUser.biography) bio = gqlUser.biography;
+        if (typeof gqlUser.is_private === 'boolean') isPrivate = gqlUser.is_private;
+      }
+    } catch (err) {
+      diag.gqlStatus = err.message;
+    }
+  }
+
+  // Step 2b: Fallback logged-in web_profile_info API with full same-origin CSRF headers
   if (savedCookies && (!userId || !hdPicUrl)) {
     const apiCsrf = savedCookies.match(/csrftoken=([^;]+)/)?.[1] || csrf || '';
     try {
@@ -368,7 +410,7 @@ export async function extractInstagramProfilePicture(targetUrl) {
     }
   }
 
-  // Step 1c: If still missing userId, try Instagram search API (with session)
+  // Step 2c: If still missing userId, try Instagram search API (with session)
   if (!userId && savedCookies) {
     try {
       const apiCsrf = savedCookies.match(/csrftoken=([^;]+)/)?.[1] || csrf || '';
@@ -407,7 +449,7 @@ export async function extractInstagramProfilePicture(targetUrl) {
     }
   }
 
-  // Step 2: authenticated mobile API (i.instagram.com/api/v1/users/{id}/info/) - returns true uncompressed 1080x1080!
+  // Step 3: Fallback authenticated mobile API (i.instagram.com/api/v1/users/{id}/info/)
   if (!hdPicUrl && userId && savedCookies) {
     try {
       const infoRes = await fetch(`https://i.instagram.com/api/v1/users/${userId}/info/`, {
@@ -434,45 +476,6 @@ export async function extractInstagramProfilePicture(targetUrl) {
       }
     } catch (err) {
       diag.mobileApiError = err.message;
-    }
-  }
-
-  // Step 3: Relay GraphQL (TRUE 1080x1080 hd_profile_pic_url_info) - tries with session first, then anon if needed
-  if (!hdPicUrl && userId && lsd) {
-    try {
-      let gqlJson = await queryIgRelayHdProfile(username, userId, lsd, csrf, mergedCookies);
-
-      // Self-healing: if Instagram rotated doc_id or added a new relayprovider variable, auto-discover & retry once
-      const missingVar = gqlJson?.errors?.some((e) =>
-        String(e.message || '').includes('missing_required_variable_value')
-      );
-      if ((!gqlJson?.data?.user?.hd_profile_pic_url_info?.url || missingVar) && html) {
-        await refreshIgProfileRelaySignature(html);
-        gqlJson = await queryIgRelayHdProfile(username, userId, lsd, csrf, mergedCookies);
-      }
-
-      diag.gqlStatus = gqlJson?.data?.user ? 'ok' : (gqlJson?.errors?.[0]?.message || 'empty');
-      const gqlUser = gqlJson?.data?.user;
-      if (gqlUser) {
-        const bestHd =
-          gqlUser.hd_profile_pic_url_info?.url ||
-          gqlUser.hd_profile_pic_versions?.slice(-1)?.[0]?.url ||
-          gqlUser.profile_pic_url;
-        if (bestHd && !isAnonymousOrInvalidIgAvatar(bestHd)) {
-          hdPicUrl = bestHd;
-          diag.sourceUsed = 'relay_graphql';
-        } else if (bestHd) {
-          diag.rejectedPlaceholder = true;
-        }
-        if (gqlUser.profile_pic_url && !stdPicUrl && !isAnonymousOrInvalidIgAvatar(gqlUser.profile_pic_url)) {
-          stdPicUrl = gqlUser.profile_pic_url;
-        }
-        if (gqlUser.full_name) fullName = gqlUser.full_name;
-        if (gqlUser.biography) bio = gqlUser.biography;
-        if (typeof gqlUser.is_private === 'boolean') isPrivate = gqlUser.is_private;
-      }
-    } catch (err) {
-      diag.gqlStatus = err.message;
     }
   }
 
