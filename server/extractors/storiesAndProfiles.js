@@ -1,3 +1,4 @@
+import { extractInstagramStories } from './instagramStories.js';
 import { extractFacebookStories } from './facebookStories.js';
 import { getCookieHeaderForDomain } from '../utils/cookies.js';
 import { logError, logWarn } from '../utils/logger.js';
@@ -814,20 +815,71 @@ function isFbSilhouette(url) {
 }
 
 function measureFbCandidateResolution(url, fallbackW = 0, fallbackH = 0) {
-  if (!url) return { width: 0, height: 0 };
-  // If `ctp=s160x160` or `stp=..._s160x160` is present, Facebook CDN downscales delivery to that small box!
-  const downscale = url.match(/[?&]ctp=s(\d+)x(\d+)/) || url.match(/_s(\d+)x(\d+)/);
-  if (downscale) {
-    return { width: Number(downscale[1]), height: Number(downscale[2]) };
+  if (!url) return { width: 0, height: 0, isDownscaled: false };
+  // Check ALL CDN downscale flags (`ctp=sWxH`, `stp=..._sWxH`, `pWxH`!) — FB returns cp1_dst-jpg_s240x240_tt6 for locked profiles!
+  const ctpDown = url.match(/[?&]ctp=s(\d+)x(\d+)/);
+  if (ctpDown) {
+    return { width: Number(ctpDown[1]), height: Number(ctpDown[2]), isDownscaled: true };
+  }
+  const stpDown = url.match(/[?&]stp=[^&]*?_[sp](\d+)x(\d+)/);
+  if (stpDown) {
+    return { width: Number(stpDown[1]), height: Number(stpDown[2]), isDownscaled: true };
   }
   if (fallbackW && fallbackH) {
-    return { width: fallbackW, height: fallbackH };
+    return { width: fallbackW, height: fallbackH, isDownscaled: false };
   }
   const orig = url.match(/[?&]cstp=mx(\d+)x(\d+)/);
   if (orig) {
-    return { width: Number(orig[1]), height: Number(orig[2]) };
+    return { width: Number(orig[1]), height: Number(orig[2]), isDownscaled: false };
   }
-  return { width: 1080, height: 1080 };
+  return { width: 0, height: 0, isDownscaled: false };
+}
+
+/**
+ * Reads actual JPEG pixel width×height via a tiny ranged GET (first 64KB only, negligible bandwidth)
+ * so resolution labels are ALWAYS 100% honest (e.g. 2048×2048 vs 611×612 vs 240×240 locked!).
+ */
+async function probeRemoteImageDimensions(url) {
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': DESKTOP_UA,
+        Range: 'bytes=0-65535',
+      },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok && res.status !== 206) return null;
+    const buf = Buffer.from(await res.arrayBuffer());
+    // JPEG SOF0 / SOF1 / SOF2 markers
+    for (let i = 0; i < buf.length - 9; i++) {
+      if (buf[i] === 0xff && (buf[i + 1] === 0xc0 || buf[i + 1] === 0xc1 || buf[i + 1] === 0xc2)) {
+        const h = buf.readUInt16BE(i + 5);
+        const w = buf.readUInt16BE(i + 7);
+        if (w > 0 && h > 0 && w < 20000 && h < 20000) {
+          return { width: w, height: h };
+        }
+      }
+    }
+  } catch {
+    // Ignore probe errors
+  }
+  return null;
+}
+
+function formatFbAvatarLabel(w, h, { isLocked = false, isOriginalPhoto = false } = {}) {
+  const dimsText = w && h ? `${w}×${h}` : 'HD';
+  if (w >= 720 || h >= 720) {
+    return isOriginalPhoto
+      ? `صورة البروفايل الأصلية غير مضغوطة (${dimsText} Full HD)`
+      : `صورة البروفايل عالية الدقة (${dimsText} HD)`;
+  }
+  if (w >= 400 || h >= 400) {
+    return `صورة البروفايل المتاحة (${dimsText})`;
+  }
+  if (isLocked) {
+    return `صورة البروفايل (${dimsText} • أقصى حجم يسمح به فيسبوك للحساب المقفل)`;
+  }
+  return `صورة البروفايل المصغرة (${dimsText})`;
 }
 
 /**
@@ -972,10 +1024,8 @@ export async function extractFacebookProfilePicture(targetUrl) {
             url: uri,
             width: dims.width,
             height: dims.height,
-            label:
-              dims.width >= 720
-                ? `صورة البروفايل عالية الدقة (${dims.width}×${dims.height} HD)`
-                : `صورة البروفايل المصغرة (${dims.width}×${dims.height})`,
+            priority: dims.isDownscaled ? 1 : 2,
+            label: formatFbAvatarLabel(dims.width, dims.height, { isLocked }),
           });
         }
       }
@@ -1015,7 +1065,9 @@ export async function extractFacebookProfilePicture(targetUrl) {
                 url: unescapeHtmlAndJson(best[1]),
                 width: w,
                 height: h,
-                label: `صورة البروفايل الأصلية كاملة الدقة (${w}×${h} Full HD)`,
+                priority: 3, // Highest priority: uncompressed original t39.30808-6 upload!
+                isUncroppedFullHd: true,
+                label: formatFbAvatarLabel(w, h, { isLocked, isOriginalPhoto: true }),
               });
               diag.sources.push('photo_fbid_page');
             }
@@ -1034,7 +1086,8 @@ export async function extractFacebookProfilePicture(targetUrl) {
             url: uri,
             width: dims.width,
             height: dims.height,
-            label: `صورة البروفايل العامة (${dims.width}×${dims.height})`,
+            priority: dims.isDownscaled ? 1 : 2,
+            label: formatFbAvatarLabel(dims.width, dims.height, { isLocked }),
           });
         }
       }
@@ -1049,8 +1102,7 @@ export async function extractFacebookProfilePicture(targetUrl) {
     diag.pageError = err.message;
   }
 
-  // Step 2: Facebook Graph API 2048x2048 Full-Resolution Uncropped Endpoint!
-  // Unlocks TRUE full-size original profile pictures EVEN ON LOCKED PROFILES (حساب مقفل Locked)!
+  // Step 2: Facebook Graph API 2048x2048 Endpoint (best available size for BOTH public & locked profiles!)
   if (userId) {
     const FB_PUBLIC_CLIENT_TOKEN = '6628568379|c1e620fa708a1d5696fb991c1bde5662';
     try {
@@ -1064,19 +1116,26 @@ export async function extractFacebookProfilePicture(targetUrl) {
         const gJson = await gRes.json();
         const directHdUrl = typeof gJson === 'string' ? gJson : gJson?.data?.url;
         if (directHdUrl && directHdUrl.startsWith('http') && !isFbSilhouette(directHdUrl) && !gJson?.data?.is_silhouette) {
-          const w = origWidth || gJson?.data?.width || 1080;
-          const h = origHeight || gJson?.data?.height || 1080;
+          // Measure REAL delivered resolution from CDN URL (`stp=..._s240x240`!) — never blindly trust origWidth on locked profiles!
+          const urlDims = measureFbCandidateResolution(directHdUrl);
+          const realDims = urlDims.width
+            ? urlDims
+            : (await probeRemoteImageDimensions(directHdUrl)) || {
+                width: origWidth || gJson?.data?.width || 0,
+                height: origHeight || gJson?.data?.height || 0,
+                isDownscaled: false,
+              };
+          const w = realDims.width || 0;
+          const h = realDims.height || 0;
           candidateImages.push({
             url: directHdUrl,
             width: w,
             height: h,
-            isUncroppedFullHd: true,
-            label:
-              origWidth && origHeight
-                ? `صورة البروفايل الأصلية كاملة الدقة (${origWidth}×${origHeight} Full HD)`
-                : 'صورة البروفايل الأصلية كاملة الدقة (Full HD)',
+            priority: urlDims.isDownscaled ? 1 : 2,
+            isUncroppedFullHd: !urlDims.isDownscaled && w >= 720,
+            label: formatFbAvatarLabel(w, h, { isLocked }),
           });
-          diag.sources.push('graph_2048_token');
+          diag.sources.push(`graph_2048_token:${w}x${h}`);
         }
       }
     } catch (err) {
@@ -1094,12 +1153,13 @@ export async function extractFacebookProfilePicture(targetUrl) {
       });
       const loc = headRes.headers.get('location');
       if (loc && loc.startsWith('http') && !isFbSilhouette(loc)) {
-        const dims = measureFbCandidateResolution(loc, origWidth || 1080, origHeight || 1080);
+        const dims = measureFbCandidateResolution(loc);
         candidateImages.push({
           url: loc,
           width: dims.width,
           height: dims.height,
-          label: `صورة البروفايل المباشرة (${dims.width}×${dims.height})`,
+          priority: dims.isDownscaled ? 1 : 2,
+          label: formatFbAvatarLabel(dims.width, dims.height, { isLocked }),
         });
       }
     } catch {
@@ -1111,22 +1171,36 @@ export async function extractFacebookProfilePicture(targetUrl) {
     profileName = pathClean && pathClean !== 'profile.php' ? pathClean : userId || 'مستخدم فيسبوك';
   }
 
-  // Sort HIGHEST resolution first (and prefer uncropped URLs without ctp=s160x160!) BEFORE deduplicating!
+  // Sort by real pixel area first, then prefer original uncompressed photo (`priority: 3` > `2` > `1`)!
   candidateImages.sort((a, b) => {
-    if (Boolean(a.isUncroppedFullHd) !== Boolean(b.isUncroppedFullHd)) {
-      return a.isUncroppedFullHd ? -1 : 1;
-    }
-    return (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0);
+    const areaA = (a.width || 0) * (a.height || 0);
+    const areaB = (b.width || 0) * (b.height || 0);
+    if (areaA !== areaB) return areaB - areaA;
+    return (b.priority || 0) - (a.priority || 0);
   });
 
-  // Deduplicate keeping distinct resolution tiers (e.g. Full HD 1638x1653 + quick 160x160 thumbnail if different)
+  // Deduplicate keeping distinct resolution tiers (avoiding duplicate 2048×2048 entries of the same image!)
   const uniqueImages = [];
-  const seenUrls = new Set();
+  const seenKeys = new Set();
   for (const item of candidateImages) {
-    const dedupKey = `${item.url.split('?')[0]}_${item.width || 0}x${item.height || 0}`;
-    if (!seenUrls.has(dedupKey)) {
-      seenUrls.add(dedupKey);
+    const fileId = item.url.split('?')[0].split('/').pop();
+    const dedupKey = `${fileId}_${item.width || 0}x${item.height || 0}`;
+    if (!seenKeys.has(dedupKey)) {
+      seenKeys.add(dedupKey);
       uniqueImages.push(item);
+    }
+  }
+
+  // Probe the top winning candidate if dimensions are still uncertain so label is 100% honest
+  if (uniqueImages.length > 0 && (!uniqueImages[0].width || !uniqueImages[0].height)) {
+    const probed = await probeRemoteImageDimensions(uniqueImages[0].url);
+    if (probed) {
+      uniqueImages[0].width = probed.width;
+      uniqueImages[0].height = probed.height;
+      uniqueImages[0].label = formatFbAvatarLabel(probed.width, probed.height, {
+        isLocked,
+        isOriginalPhoto: uniqueImages[0].priority === 3,
+      });
     }
   }
 
@@ -1142,8 +1216,9 @@ export async function extractFacebookProfilePicture(targetUrl) {
     );
   }
 
-  if ((uniqueImages[0].width || 0) < 400) {
-    logWarn('facebook_profile', `Low-res (${uniqueImages[0].width}x${uniqueImages[0].height}) Facebook avatar for ${profileName}`, {
+  const topAvatar = uniqueImages[0];
+  if ((topAvatar.width || 0) > 0 && (topAvatar.width || 0) < 400 && !isLocked) {
+    logWarn('facebook_profile', `Low-res (${topAvatar.width}x${topAvatar.height}) Facebook avatar for ${profileName}`, {
       url: targetUrl,
       mode: 'profile',
       platform: 'facebook',
@@ -1151,20 +1226,22 @@ export async function extractFacebookProfilePicture(targetUrl) {
     });
   }
 
+  const isLockedLimited = isLocked && (topAvatar.width || 0) < 400;
+
   const items = [
     {
       id: `fb_avatar_${userId || 'user'}`,
       type: 'image',
       title: `صورة بروفايل ${profileName}${isLocked ? ' (حساب مقفل Locked)' : ''}`,
-      thumbnail: uniqueImages[0].url,
+      thumbnail: topAvatar.url,
       duration: null,
-      previewUrl: uniqueImages[0].url,
+      previewUrl: topAvatar.url,
       formats: uniqueImages.map((img, i) => ({
         id: `fb_pic_${i + 1}`,
         url: img.url,
         ext: 'jpg',
-        height: img.height || 1080,
-        width: img.width || 1080,
+        height: img.height || 0,
+        width: img.width || 0,
         filesize: null,
         hasVideo: false,
         hasAudio: false,
@@ -1175,6 +1252,12 @@ export async function extractFacebookProfilePicture(targetUrl) {
   ];
 
   if (coverUrl) {
+    const coverUrlDims = measureFbCandidateResolution(coverUrl);
+    const coverDims =
+      coverUrlDims.width && coverUrlDims.height
+        ? coverUrlDims
+        : (await probeRemoteImageDimensions(coverUrl)) || { width: 0, height: 0 };
+    const coverDimLabel = coverDims.width && coverDims.height ? `${coverDims.width}×${coverDims.height}` : 'HD';
     items.push({
       id: `fb_cover_${userId || 'user'}`,
       type: 'image',
@@ -1187,16 +1270,24 @@ export async function extractFacebookProfilePicture(targetUrl) {
           id: 'fb_cover_hd',
           url: coverUrl,
           ext: 'jpg',
-          height: 1080,
-          width: 1920,
+          height: coverDims.height || 0,
+          width: coverDims.width || 0,
           filesize: null,
           hasVideo: false,
           hasAudio: false,
           isProgressive: true,
-          label: 'صورة الغلاف الأصلية عالية الدقة (HD)',
+          label: `صورة الغلاف المتاحة (${coverDimLabel} • JPG)`,
         },
       ],
     });
+  }
+
+  const descParts = [];
+  if (userId) descParts.push(`معرف الحساب الرقمي (UID): ${userId}`);
+  if (isLockedLimited && origWidth && origHeight) {
+    descParts.push(
+      `ملاحظة: الحساب مقفل (Locked) لذا يمنع فيسبوك خوادمه من إرجاع الصورة بأكبر من ${topAvatar.width}×${topAvatar.height} لغير الأصدقاء (المقاس الأصلي المرفوع: ${origWidth}×${origHeight}).`
+    );
   }
 
   return {
@@ -1206,9 +1297,9 @@ export async function extractFacebookProfilePicture(targetUrl) {
     isLockedOrPrivate: isLocked,
     privacyBadge: isLocked ? 'حساب مقفل (Locked Profile)' : 'حساب فيسبوك',
     title: `صورة بروفايل ${profileName}`,
-    description: userId ? `معرف الحساب الرقمي (UID): ${userId}` : '',
+    description: descParts.join(' — '),
     author: profileName,
-    thumbnail: uniqueImages[0].url,
+    thumbnail: topAvatar.url,
     items,
   };
 }
@@ -1342,158 +1433,9 @@ export async function extractOtherProfilePicture(targetUrl, platform) {
 export async function extractAnonymousStories(targetUrl, platformInfo) {
   const { platform } = platformInfo;
 
-  // 1. Instagram Anonymous Stories via Reels Media API (when server session cookies exist) + yt-dlp fallback
+  // 1. Instagram stories (username or profile URL -> numeric pk -> session-based story endpoints)
   if (platform === 'instagram') {
-    const username = extractIgUsername(targetUrl);
-    const cookieHeader = getCookieHeaderForDomain('instagram');
-
-    if (username && cookieHeader) {
-      try {
-        // Resolve user ID first
-        const profileRes = await fetch(
-          `https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`,
-          {
-            headers: {
-              'User-Agent': DESKTOP_UA,
-              'X-IG-App-ID': IG_APP_ID,
-              Cookie: cookieHeader,
-            },
-            signal: AbortSignal.timeout(12000),
-          }
-        );
-
-        if (profileRes.ok) {
-          const pJson = await profileRes.json();
-          const user = pJson?.data?.user;
-          if (user?.id) {
-            const storyRes = await fetch(
-              `https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=${user.id}`,
-              {
-                headers: {
-                  'User-Agent': DESKTOP_UA,
-                  'X-IG-App-ID': IG_APP_ID,
-                  Cookie: cookieHeader,
-                  Referer: `https://www.instagram.com/stories/${username}/`,
-                },
-                signal: AbortSignal.timeout(14000),
-              }
-            );
-
-            if (storyRes.ok) {
-              const sJson = await storyRes.json();
-              const reel = sJson?.reels?.[user.id] || sJson?.reels_media?.[0];
-              const rawItems = reel?.items || [];
-
-              if (rawItems.length > 0) {
-                const items = rawItems.map((st, idx) => {
-                  const isVideo = Boolean(st.media_type === 2 || st.video_versions?.length);
-                  const bestVid = st.video_versions?.[0];
-                  const bestImg = st.image_versions2?.candidates?.[0];
-                  const directUrl = isVideo ? bestVid?.url : bestImg?.url;
-
-                  return {
-                    id: st.id || `ig_story_${idx + 1}`,
-                    type: isVideo ? 'video' : 'image',
-                    title: `ستوري ${idx + 1} من ${rawItems.length} — @${username}`,
-                    thumbnail: bestImg?.url || directUrl,
-                    duration: st.video_duration || null,
-                    previewUrl: directUrl,
-                    formats: [
-                      {
-                        id: isVideo ? 'story_vid_hd' : 'story_img_hd',
-                        url: directUrl,
-                        ext: isVideo ? 'mp4' : 'jpg',
-                        height: (isVideo ? bestVid?.height : bestImg?.height) || 1920,
-                        width: (isVideo ? bestVid?.width : bestImg?.width) || 1080,
-                        filesize: null,
-                        hasVideo: isVideo,
-                        hasAudio: isVideo,
-                        isProgressive: true,
-                        label: isVideo
-                          ? 'فيديو ستوري أصلي (HD MP4 • تصفح مجهول)'
-                          : 'صورة ستوري أصلية (HD JPG • تصفح مجهول)',
-                      },
-                    ],
-                  };
-                });
-
-                return {
-                  platform: 'instagram',
-                  platformLabel: 'ستوري انستجرام (مجهول الهوية)',
-                  contentType: 'story',
-                  isAnonymous: true,
-                  title: `ستوري @${username} (${items.length} قصة نشطة)`,
-                  description: 'تم الاستخراج بشكل مجهول تماماً بدون ظهور اسمك لدى صاحب الحساب.',
-                  author: `${user.full_name || username} (@${username})`,
-                  authorAvatar: user.profile_pic_url_hd || user.profile_pic_url,
-                  thumbnail: items[0].thumbnail,
-                  items,
-                };
-              } else {
-                throw new Error(`لا توجد ستوريهات نشطة حالياً لحساب @${username} (أو أن الحساب خاص).`);
-              }
-            }
-          }
-        }
-      } catch (err) {
-        if (err.message.includes('لا توجد ستوريهات')) throw err;
-      }
-    }
-
-    // Pre-check public Instagram profile HTML even without cookies:
-    // If account is public & latest_reel_media is null/0, we immediately know there are NO active stories!
-    if (username && !cookieHeader) {
-      try {
-        const preRes = await fetch(`https://www.instagram.com/${encodeURIComponent(username)}/`, {
-          headers: {
-            'User-Agent': DESKTOP_UA,
-            Accept: 'text/html,application/xhtml+xml',
-            'Sec-Fetch-Dest': 'document',
-            'Sec-Fetch-Mode': 'navigate',
-          },
-          signal: AbortSignal.timeout(10000),
-        });
-        if (preRes.ok) {
-          const preHtml = await preRes.text();
-          const isPriv = preHtml.includes('"is_private":true');
-          const noActiveStory = preHtml.includes('"latest_reel_media":null') || preHtml.includes('"latest_reel_media":0');
-          if (isPriv) {
-            throw new Error(`حساب @${username} خاص (Private)، لا يمكن استخراج قصصه إلا لمتابعيه.`);
-          }
-          if (noActiveStory) {
-            throw new Error(`لا توجد أي ستوريهات نشطة حالياً لحساب @${username} على انستجرام.`);
-          }
-        }
-      } catch (preErr) {
-        if (preErr.message.includes('خاص') || preErr.message.includes('لا توجد')) {
-          throw preErr;
-        }
-      }
-    }
-
-    // Try yt-dlp on stories URL
-    const storyUrl = username
-      ? `https://www.instagram.com/stories/${username}/`
-      : targetUrl;
-    try {
-      const ytdlpRes = await extractWithYtDlp(storyUrl, {
-        platformLabel: 'ستوري انستجرام',
-        maxItems: 30,
-      });
-      return {
-        ...ytdlpRes,
-        platform: 'instagram',
-        platformLabel: 'ستوري انستجرام (مجهول الهوية)',
-        contentType: 'story',
-        isAnonymous: true,
-      };
-    } catch {
-      throw new Error(
-        cookieHeader
-          ? 'لم يتم العثور على ستوريهات عامة نشطة لهذا الحساب حالياً، أو انتهت صلاحية كوكيز السيرفر.'
-          : 'مطلوب إعداد لمرة واحدة فقط: شركة Meta تمنع عرض القصص بدون جلسة؛ ضع ملف Cookies لحساب انستجرام ثانوي (وهمي) مرة واحدة فقط في زر (إعدادات السيرفر) بالأعلى، وسيعمل الموقع تلقائياً لشهور لك ولكل الزوار بدون تكرار!'
-      );
-    }
+    return await extractInstagramStories(targetUrl);
   }
 
   // 2. Facebook stories (session-based extractor: resolves story_bucket id, then reads every story permalink)

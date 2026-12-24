@@ -253,6 +253,12 @@ export default function ResultCard({ result, onPreview }) {
               {result.author}
             </p>
           )}
+
+          {result.contentType === 'profile' && result.description?.includes('ملاحظة:') && (
+            <p className="mt-2 p-2.5 rounded-xl text-[11px] font-bold bg-amber-500/10 border border-amber-500/20 text-amber-700 dark:text-amber-300 leading-relaxed">
+              {result.description}
+            </p>
+          )}
         </div>
       </div>
 
