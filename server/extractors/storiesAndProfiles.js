@@ -33,8 +33,9 @@ function extractIgUsername(urlStr) {
   return null;
 }
 
-// Cached Relay operation signature for Instagram 1080x1080 Full HD profile picture (auto-refreshes if IG rotates doc_id!)
+// Cached Relay operation signatures for Instagram 1080x1080 Full HD profile picture (auto-refreshes if IG rotates doc_id!)
 let igProfileRelayCache = {
+  rootDocId: '27981003384861049',
   docId: '29442174885450179',
   providers: [
     'PolarisCannesGuardianExperienceEnabled',
@@ -49,9 +50,14 @@ let igProfileRelayCache = {
 };
 
 /**
- * Self-healing auto-discovery of PolarisProfilePageContentQuery doc_id & relayproviders from Instagram's live JS bundles
+ * Self-healing auto-discovery of PolarisProfilePageContentQuery & Root query doc_ids from Instagram's live JS bundles
  */
 async function refreshIgProfileRelaySignature(html) {
+  const rootInline = html.match(/"queryID"\s*:\s*"(\d{14,24})"[^}]{0,120}?"PolarisLoggedOutDesktopWWWProfileRootContentQuery"/);
+  if (rootInline?.[1]) {
+    igProfileRelayCache.rootDocId = rootInline[1];
+  }
+
   const rsrcJs = [
     ...new Set(
       [...html.matchAll(/https:\\\/\\\/static\.cdninstagram\.com\\\/rsrc\.php\\\/[^"']+\.js[^"']*/g)].map((m) =>
@@ -71,6 +77,13 @@ async function refreshIgProfileRelaySignature(html) {
           const sr = await fetch(sUrl, { signal: AbortSignal.timeout(8000) });
           if (!sr.ok) return;
           const js = await sr.text();
+
+          const rootMatch = js.match(
+            /__d\("PolarisLoggedOutDesktopWWWProfileRootContentQuery_instagramRelayOperation",\[\],\(function\([^)]*\)\{[^{}]*exports="(\d{14,24})"/
+          );
+          if (rootMatch?.[1]) {
+            igProfileRelayCache.rootDocId = rootMatch[1];
+          }
 
           const opMatch = js.match(
             /__d\("PolarisProfilePageContentQuery_instagramRelayOperation",\[\],\(function\([^)]*\)\{[^{}]*exports="(\d{14,24})"/
@@ -98,6 +111,64 @@ async function refreshIgProfileRelaySignature(html) {
   if (discoveredDocId) igProfileRelayCache.docId = discoveredDocId;
   if (discoveredProviders?.length) igProfileRelayCache.providers = discoveredProviders;
   return igProfileRelayCache;
+}
+
+/**
+ * Stateless Zero-Cookie Instagram GraphQL Gateway (`https://www.instagram.com/api/graphql`)
+ * Unlike `/graphql/query` (which throws 403 without cookies or 1357001 "Log in to continue" on VPS sessions),
+ * `/api/graphql` works cleanly with ZERO cookies and static LSD token!
+ */
+async function queryIgStatelessApiGraphql(friendlyName, docId, variables, username, lsdToken = 'AVqbxe3J_YA') {
+  const lsd = lsdToken || 'AVqbxe3J_YA';
+  const res = await fetch('https://www.instagram.com/api/graphql', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'User-Agent': DESKTOP_UA,
+      'X-IG-App-ID': IG_APP_ID,
+      'X-FB-LSD': lsd,
+      'X-ASBD-ID': '129477',
+      'X-FB-Friendly-Name': friendlyName,
+      'Sec-Fetch-Dest': 'empty',
+      'Sec-Fetch-Mode': 'cors',
+      'Sec-Fetch-Site': 'same-origin',
+      Origin: 'https://www.instagram.com',
+      Referer: `https://www.instagram.com/${username}/`,
+    },
+    body: new URLSearchParams({
+      av: '0',
+      __d: 'www',
+      __user: '0',
+      __a: '1',
+      __req: '1',
+      lsd,
+      fb_api_caller_class: 'RelayModern',
+      fb_api_req_friendly_name: friendlyName,
+      variables: JSON.stringify(variables),
+      server_timestamps: 'true',
+      doc_id: String(docId),
+    }),
+    signal: AbortSignal.timeout(12000),
+  });
+
+  if (!res.ok) {
+    return { __httpStatus: res.status };
+  }
+  const rawText = await res.text();
+  const cleanText = rawText.replace(/^\s*for\s*\(\s*;\s*;\s*\)\s*;\s*/, '').trim();
+  return JSON.parse(cleanText);
+}
+
+function buildPolarisProfileVars(pk) {
+  const vars = {
+    enable_integrity_filters: true,
+    id: String(pk),
+    render_surface: 'PROFILE',
+  };
+  for (const p of igProfileRelayCache.providers) {
+    vars[`__relay_internal__pv__${p}relayprovider`] = p === 'PolarisCannesGuardianExperienceEnabled';
+  }
+  return vars;
 }
 
 async function queryIgRelayHdProfile(username, pk, { lsd, csrf = '', cookieStr = '', fbDtsg = '', actorId = '0' }) {
@@ -299,7 +370,76 @@ export async function extractInstagramProfilePicture(targetUrl) {
     htmlSnippet: null,
   };
 
-  // Step 1: Load the profile document (numeric pk, LSD token, fb_dtsg, CSRF cookie, preloaded user JSON)
+  // Step 0: Fast Stateless Zero-Cookie `/api/graphql` Lookup (immune to sessionid 1357001 errors & /api/v1/ 429 limits!)
+  try {
+    const rootJson = await queryIgStatelessApiGraphql(
+      'PolarisLoggedOutDesktopWWWProfileRootContentQuery',
+      igProfileRelayCache.rootDocId,
+      { username },
+      username
+    );
+    const rootUser = rootJson?.data?.xig_user_by_username;
+    diag.statelessRootStatus = rootUser
+      ? 'ok'
+      : rootJson?.error
+        ? `async_err_${rootJson.error}`
+        : `http_${rootJson?.__httpStatus || 'empty'}`;
+    if (rootUser) {
+      userId = rootUser.pk || userId;
+      if (!isAnonymousOrInvalidIgAvatar(rootUser.profile_pic_url)) {
+        stdPicUrl = rootUser.profile_pic_url;
+      }
+      fullName = rootUser.full_name || fullName;
+      bio = rootUser.biography || bio;
+      isPrivate = Boolean(rootUser.is_private);
+      diag.hasUserId = Boolean(userId);
+    }
+  } catch (err) {
+    diag.statelessRootStatus = err.message;
+  }
+
+  const runStatelessHdQuery = async (lsdHint = 'AVqbxe3J_YA') => {
+    if (!userId) return null;
+    try {
+      const hdJson = await queryIgStatelessApiGraphql(
+        'PolarisProfilePageContentQuery',
+        igProfileRelayCache.docId,
+        buildPolarisProfileVars(userId),
+        username,
+        lsdHint
+      );
+      diag.statelessHdStatus = hdJson?.data?.user
+        ? 'ok'
+        : hdJson?.error
+          ? `async_err_${hdJson.error}`
+          : hdJson?.errors?.[0]?.message || `http_${hdJson?.__httpStatus || 'empty'}`;
+      return hdJson;
+    } catch (err) {
+      diag.statelessHdStatus = err.message;
+      return null;
+    }
+  };
+
+  // Try getting 1080x1080 HD immediately via stateless `/api/graphql` if Step 0 already resolved userId!
+  if (userId) {
+    const hdJson0 = await runStatelessHdQuery();
+    const u0 = hdJson0?.data?.user;
+    if (u0) {
+      const best0 =
+        u0.hd_profile_pic_url_info?.url ||
+        u0.hd_profile_pic_versions?.slice(-1)?.[0]?.url ||
+        u0.profile_pic_url;
+      if (best0 && !isAnonymousOrInvalidIgAvatar(best0) && detectIgAvatarResolution(best0).isTrueHd) {
+        hdPicUrl = best0;
+        diag.sourceUsed = 'stateless_api_graphql_fast';
+      }
+      if (u0.full_name) fullName = u0.full_name;
+      if (u0.biography) bio = u0.biography;
+      if (typeof u0.is_private === 'boolean') isPrivate = u0.is_private;
+    }
+  }
+
+  // Step 1: Load the profile document ONLY if we still need userId or 1080x1080 HD URL!
   let html = '';
   let mergedCookies = savedCookies || '';
   let csrf = '';
@@ -307,74 +447,75 @@ export async function extractInstagramProfilePicture(targetUrl) {
   let fbDtsg = '';
   let actorId = savedCookies.match(/(?:^|;\s*)ds_user_id=(\d+)/)?.[1] || '0';
 
-  for (const lang of ['en-US,en;q=0.9', 'en-GB,en;q=0.8']) {
-    try {
-      const pageRes = await fetch(`https://www.instagram.com/${encodeURIComponent(username)}/`, {
-        headers: {
-          'User-Agent': DESKTOP_UA,
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': lang,
-          'Sec-Fetch-Dest': 'document',
-          'Sec-Fetch-Mode': 'navigate',
-          'Sec-Fetch-Site': 'none',
-          ...(savedCookies ? { Cookie: savedCookies } : {}),
-        },
-        redirect: 'follow',
-        signal: AbortSignal.timeout(14000),
-      });
-      diag.pageStatus = pageRes.status;
-      if (/accounts\/login|challenge/.test(pageRes.url)) diag.loginWall = true;
-      if (!pageRes.ok) continue;
+  if (!hdPicUrl || !detectIgAvatarResolution(hdPicUrl).isTrueHd) {
+    for (const lang of ['en-US,en;q=0.9', 'en-GB,en;q=0.8']) {
+      try {
+        const pageRes = await fetch(`https://www.instagram.com/${encodeURIComponent(username)}/`, {
+          headers: {
+            'User-Agent': DESKTOP_UA,
+            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': lang,
+            'Sec-Fetch-Dest': 'document',
+            'Sec-Fetch-Mode': 'navigate',
+            'Sec-Fetch-Site': 'none',
+            ...(savedCookies ? { Cookie: savedCookies } : {}),
+          },
+          redirect: 'follow',
+          signal: AbortSignal.timeout(14000),
+        });
+        diag.pageStatus = pageRes.status;
+        if (/accounts\/login|challenge/.test(pageRes.url)) diag.loginWall = true;
+        if (!pageRes.ok) continue;
 
-      const setCookies = pageRes.headers.getSetCookie ? pageRes.headers.getSetCookie() : [];
-      const freshCookies = setCookies.map((c) => c.split(';')[0]).join('; ');
-      mergedCookies = [savedCookies, freshCookies].filter(Boolean).join('; ');
-      csrf = mergedCookies.match(/csrftoken=([^;]+)/)?.[1] || '';
-      html = await pageRes.text();
-      lsd = html.match(/"LSD",\[\],\{"token":"([^"]+)"\}/)?.[1] || '';
-      fbDtsg =
-        html.match(/"DTSGInitialData"\s*,\s*\[\]\s*,\s*\{\s*"token"\s*:\s*"([^"]+)"/)?.[1] ||
-        html.match(/"DTSGInitData"\s*,\s*\[\]\s*,\s*\{\s*"token"\s*:\s*"([^"]+)"/)?.[1] ||
-        html.match(/"dtsg"\s*:\s*\{\s*"token"\s*:\s*"([^"]+)"/)?.[1] ||
-        '';
-      const htmlActor =
-        html.match(/"viewerId"\s*:\s*"(\d+)"/)?.[1] ||
-        html.match(/"actorID"\s*:\s*"(\d+)"/)?.[1];
-      if (htmlActor && htmlActor !== '0') actorId = htmlActor;
+        const setCookies = pageRes.headers.getSetCookie ? pageRes.headers.getSetCookie() : [];
+        const freshCookies = setCookies.map((c) => c.split(';')[0]).join('; ');
+        mergedCookies = [savedCookies, freshCookies].filter(Boolean).join('; ');
+        csrf = mergedCookies.match(/csrftoken=([^;]+)/)?.[1] || '';
+        html = await pageRes.text();
+        lsd = html.match(/"LSD",\[\],\{"token":"([^"]+)"\}/)?.[1] || '';
+        fbDtsg =
+          html.match(/"DTSGInitialData"\s*,\s*\[\]\s*,\s*\{\s*"token"\s*:\s*"([^"]+)"/)?.[1] ||
+          html.match(/"DTSGInitData"\s*,\s*\[\]\s*,\s*\{\s*"token"\s*:\s*"([^"]+)"/)?.[1] ||
+          html.match(/"dtsg"\s*:\s*\{\s*"token"\s*:\s*"([^"]+)"/)?.[1] ||
+          '';
+        const htmlActor =
+          html.match(/"viewerId"\s*:\s*"(\d+)"/)?.[1] ||
+          html.match(/"actorID"\s*:\s*"(\d+)"/)?.[1];
+        if (htmlActor && htmlActor !== '0') actorId = htmlActor;
 
-      // Logged-out AND logged-in Instagram profile HTML userID locations
-      const pkMatch =
-        html.match(/"xig_user_by_username"\s*:\s*\{\s*"pk"\s*:\s*"(\d+)"/) ||
-        html.match(/"page_id"\s*:\s*"profilePage_(\d+)"/) ||
-        html.match(/profilePage_(\d+)/) ||
-        html.match(/"profile_id"\s*:\s*"(\d+)"/) ||
-        html.match(/"target_id"\s*:\s*"(\d+)"/) ||
-        html.match(/"props"\s*:\s*\{[^}]*"id"\s*:\s*"(\d{5,})"/) ||
-        html.match(/"user_id"\s*:\s*"(\d+)"/);
-      if (pkMatch?.[1]) userId = pkMatch[1];
+        const pkMatch =
+          html.match(/"xig_user_by_username"\s*:\s*\{\s*"pk"\s*:\s*"(\d+)"/) ||
+          html.match(/"page_id"\s*:\s*"profilePage_(\d+)"/) ||
+          html.match(/profilePage_(\d+)/) ||
+          html.match(/"profile_id"\s*:\s*"(\d+)"/) ||
+          html.match(/"target_id"\s*:\s*"(\d+)"/) ||
+          html.match(/"props"\s*:\s*\{[^}]*"id"\s*:\s*"(\d{5,})"/) ||
+          html.match(/"user_id"\s*:\s*"(\d+)"/);
+        if (pkMatch?.[1]) userId = pkMatch[1];
 
-      const xigIdx = html.indexOf('"xig_user_by_username"');
-      if (xigIdx !== -1) {
-        const uData = readJsonObjectFrom(html, xigIdx + '"xig_user_by_username":'.length);
-        if (uData) {
-          userId = uData.pk || userId;
-          if (!isAnonymousOrInvalidIgAvatar(uData.profile_pic_url)) {
-            stdPicUrl = uData.profile_pic_url;
-          } else if (uData.profile_pic_url) {
-            diag.rejectedPlaceholder = true;
+        const xigIdx = html.indexOf('"xig_user_by_username"');
+        if (xigIdx !== -1) {
+          const uData = readJsonObjectFrom(html, xigIdx + '"xig_user_by_username":'.length);
+          if (uData) {
+            userId = uData.pk || userId;
+            if (!isAnonymousOrInvalidIgAvatar(uData.profile_pic_url)) {
+              stdPicUrl = uData.profile_pic_url;
+            } else if (uData.profile_pic_url) {
+              diag.rejectedPlaceholder = true;
+            }
+            fullName = uData.full_name || fullName;
+            bio = uData.biography || bio;
+            isPrivate = Boolean(uData.is_private);
           }
-          fullName = uData.full_name || fullName;
-          bio = uData.biography || bio;
-          isPrivate = Boolean(uData.is_private);
         }
+        if (html.includes('"is_private":true')) isPrivate = true;
+        diag.hasUserId = Boolean(userId);
+        diag.hasLsd = Boolean(lsd);
+        diag.hasDtsg = Boolean(fbDtsg);
+        if (userId) break;
+      } catch (err) {
+        diag.pageError = err.message;
       }
-      if (html.includes('"is_private":true')) isPrivate = true;
-      diag.hasUserId = Boolean(userId);
-      diag.hasLsd = Boolean(lsd);
-      diag.hasDtsg = Boolean(fbDtsg);
-      if (userId) break;
-    } catch (err) {
-      diag.pageError = err.message;
     }
   }
 
@@ -402,8 +543,22 @@ export async function extractInstagramProfilePicture(targetUrl) {
     return Boolean(hdPicUrl && detectIgAvatarResolution(hdPicUrl).isTrueHd);
   };
 
-  // Step 2A: Relay GraphQL (with fb_dtsg + actorId when logged in, or direct lsd when logged out)
-  if (!hdPicUrl && userId && lsd) {
+  // Step 2A: Stateless Zero-Cookie `/api/graphql` HD fetch using userId resolved from HTML!
+  // (Crucial on VPS when Step 1 got userId via cookies, because `/api/graphql` works WITHOUT sessionid and NEVER throws 1357001!)
+  if ((!hdPicUrl || !detectIgAvatarResolution(hdPicUrl).isTrueHd) && userId) {
+    let hdJson = await runStatelessHdQuery(lsd || 'AVqbxe3J_YA');
+    const missingVar = hdJson?.errors?.some((e) =>
+      String(e.message || '').includes('missing_required_variable_value')
+    );
+    if ((!hdJson?.data?.user?.hd_profile_pic_url_info?.url || missingVar) && html && !hdJson?.error) {
+      await refreshIgProfileRelaySignature(html);
+      hdJson = await runStatelessHdQuery(lsd || 'AVqbxe3J_YA');
+    }
+    applyGqlUser(hdJson?.data?.user, 'stateless_api_graphql');
+  }
+
+  // Step 2B: Authenticated `/graphql/query` fallback (with fb_dtsg + actorId)
+  if ((!hdPicUrl || !detectIgAvatarResolution(hdPicUrl).isTrueHd) && userId && lsd) {
     try {
       let gqlJson = await queryIgRelayHdProfile(username, userId, {
         lsd,
@@ -412,20 +567,6 @@ export async function extractInstagramProfilePicture(targetUrl) {
         fbDtsg,
         actorId,
       });
-
-      const missingVar = gqlJson?.errors?.some((e) =>
-        String(e.message || '').includes('missing_required_variable_value')
-      );
-      if ((!gqlJson?.data?.user?.hd_profile_pic_url_info?.url || missingVar) && html && !gqlJson?.error) {
-        await refreshIgProfileRelaySignature(html);
-        gqlJson = await queryIgRelayHdProfile(username, userId, {
-          lsd,
-          csrf,
-          cookieStr: mergedCookies,
-          fbDtsg,
-          actorId,
-        });
-      }
 
       diag.gqlStatus = gqlJson?.data?.user
         ? 'ok'
@@ -436,37 +577,6 @@ export async function extractInstagramProfilePicture(targetUrl) {
       applyGqlUser(gqlJson?.data?.user, 'relay_graphql_primary');
     } catch (err) {
       diag.gqlStatus = err.message;
-    }
-  }
-
-  // Step 2B: Clean Anonymous Relay GraphQL (NO sessionid!) using /accounts/login/ LSD token
-  // Bypasses any logged-in session CSRF/DTSG mismatch or session rate-limit once userId is known!
-  if ((!hdPicUrl || !detectIgAvatarResolution(hdPicUrl).isTrueHd) && userId && savedCookies) {
-    try {
-      const anonTokens = await fetchCleanAnonIgTokens();
-      if (anonTokens?.lsd) {
-        let anonGql = await queryIgRelayHdProfile(username, userId, {
-          lsd: anonTokens.lsd,
-          csrf: anonTokens.csrf,
-          cookieStr: anonTokens.cookieStr,
-        });
-        if (!anonGql?.data?.user?.hd_profile_pic_url_info?.url && anonTokens.html && !anonGql?.error) {
-          await refreshIgProfileRelaySignature(anonTokens.html);
-          anonGql = await queryIgRelayHdProfile(username, userId, {
-            lsd: anonTokens.lsd,
-            csrf: anonTokens.csrf,
-            cookieStr: anonTokens.cookieStr,
-          });
-        }
-        diag.anonGqlStatus = anonGql?.data?.user
-          ? 'ok'
-          : anonGql?.error
-            ? `async_err_${anonGql.error}`
-            : anonGql?.errors?.[0]?.message || 'empty';
-        applyGqlUser(anonGql?.data?.user, 'relay_graphql_anon');
-      }
-    } catch (err) {
-      diag.anonGqlStatus = err.message;
     }
   }
 
