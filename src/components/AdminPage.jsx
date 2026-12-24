@@ -51,7 +51,9 @@ function formatDate(iso) {
 }
 
 export default function AdminPage({ darkMode, setDarkMode }) {
-  const [token, setToken] = useState(() => localStorage.getItem(TOKEN_STORAGE_KEY) || '');
+  const [token, setToken] = useState(
+    () => localStorage.getItem(TOKEN_STORAGE_KEY) || sessionStorage.getItem(TOKEN_STORAGE_KEY) || ''
+  );
   const [authChecked, setAuthChecked] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
   const [passwordConfigured, setPasswordConfigured] = useState(true);
@@ -59,6 +61,7 @@ export default function AdminPage({ darkMode, setDarkMode }) {
 
   // Login state
   const [loginPassword, setLoginPassword] = useState('');
+  const [rememberMe, setRememberMe] = useState(true);
   const [loginLoading, setLoginLoading] = useState(false);
   const [loginError, setLoginError] = useState('');
 
@@ -99,6 +102,7 @@ export default function AdminPage({ darkMode, setDarkMode }) {
       // ignore
     }
     localStorage.removeItem(TOKEN_STORAGE_KEY);
+    sessionStorage.removeItem(TOKEN_STORAGE_KEY);
     setToken('');
     setAuthenticated(false);
     setOverview(null);
@@ -121,6 +125,7 @@ export default function AdminPage({ darkMode, setDarkMode }) {
           setAuthenticated(true);
         } else if (token) {
           localStorage.removeItem(TOKEN_STORAGE_KEY);
+          sessionStorage.removeItem(TOKEN_STORAGE_KEY);
           setToken('');
         }
       } catch {
@@ -177,13 +182,19 @@ export default function AdminPage({ darkMode, setDarkMode }) {
       const res = await fetch('/api/admin/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: loginPassword }),
+        body: JSON.stringify({ password: loginPassword, rememberMe }),
       });
       const data = await res.json();
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'فشل تسجيل الدخول.');
       }
-      localStorage.setItem(TOKEN_STORAGE_KEY, data.token);
+      if (rememberMe) {
+        localStorage.setItem(TOKEN_STORAGE_KEY, data.token);
+        sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+      } else {
+        sessionStorage.setItem(TOKEN_STORAGE_KEY, data.token);
+        localStorage.removeItem(TOKEN_STORAGE_KEY);
+      }
       setToken(data.token);
       setAuthenticated(true);
       setLoginPassword('');
@@ -320,6 +331,16 @@ export default function AdminPage({ darkMode, setDarkMode }) {
                 className="w-full px-4 py-3 rounded-xl text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />
             </div>
+
+            <label className="flex items-center gap-2.5 text-xs font-bold text-slate-600 dark:text-slate-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={rememberMe}
+                onChange={(e) => setRememberMe(e.target.checked)}
+                className="w-4 h-4 rounded accent-indigo-600 cursor-pointer"
+              />
+              <span>تذكرني (البقاء مسجّل الدخول لمدة 90 يوماً)</span>
+            </label>
 
             {loginError && (
               <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 text-xs font-bold">

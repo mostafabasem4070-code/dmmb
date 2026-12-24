@@ -218,7 +218,7 @@ app.get('/api/admin/me', (req, res) => {
 });
 
 app.post('/api/admin/login', adminLoginLimiter, (req, res) => {
-  const { password } = req.body || {};
+  const { password, rememberMe = true } = req.body || {};
 
   if (process.env.NODE_ENV === 'production' && !isPasswordConfigured()) {
     return res.status(403).json({
@@ -238,15 +238,17 @@ app.post('/api/admin/login', adminLoginLimiter, (req, res) => {
     });
   }
 
-  const session = createAdminSession();
-  logInfo('admin_auth', 'تم تسجيل الدخول بنجاح إلى لوحة الإدارة /admin', {
-    ip: req.ip,
-    statusCode: 200,
-  });
+  const session = createAdminSession({ rememberMe: Boolean(rememberMe) });
+  logInfo(
+    'admin_auth',
+    `تم تسجيل الدخول بنجاح إلى لوحة الإدارة /admin${session.rememberMe ? ' (تذكرني - 90 يوماً)' : ''}`,
+    { ip: req.ip, statusCode: 200 }
+  );
   return res.json({
     ok: true,
     token: session.token,
     expiresInMs: session.expiresInMs,
+    rememberMe: session.rememberMe,
   });
 });
 
