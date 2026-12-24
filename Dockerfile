@@ -17,7 +17,7 @@ RUN npm run build
 FROM node:22-bookworm-slim AS runner
 
 ENV NODE_ENV=production
-ENV PORT=3000
+ENV PORT=3001
 
 # Install Python3, FFmpeg, curl, and latest yt-dlp binary
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -40,9 +40,9 @@ COPY server ./server
 
 RUN mkdir -p /app/data
 
-EXPOSE 3000
+EXPOSE 3001
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
-  CMD curl -fsS http://localhost:3000/api/health || exit 1
+  CMD curl -fsS http://localhost:3001/api/health || exit 1
 
 CMD ["node", "server/index.js"]

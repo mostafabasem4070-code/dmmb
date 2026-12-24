@@ -23,7 +23,7 @@ const __dirname = path.dirname(__filename);
 const DIST_DIR = path.resolve(__dirname, '..', 'dist');
 
 const app = express();
-const PORT = Number(process.env.PORT || 3000);
+const PORT = Number(process.env.PORT || 3001);
 
 // Trust reverse proxy (Traefik / Caddy inside Coolify)
 app.set('trust proxy', 1);

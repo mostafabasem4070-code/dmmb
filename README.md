@@ -41,10 +41,10 @@ git push -u origin main
 ### 2. الربط والنشر في Coolify
 1. افتح لوحة تحكم **Coolify** واضغط **+ New Resource** ثم اختر مستودعك من **GitHub**.
 2. اختر نوع البناء (Build Pack): **Dockerfile** (أو **Docker Compose** — كلاهما مدعوم وجاهز).
-3. اضبط المنفذ (Port Exposes): `3000` وأضف الدومين الخاص بك مع SSL تلقائي.
+3. اضبط المنفذ (Port Exposes): `3001` وأضف الدومين الخاص بك مع SSL تلقائي.
 4. في قسم **Environment Variables** أضف المتغيرات التالية:
    ```env
-   PORT=3000
+   PORT=3001
    NODE_ENV=production
    ADMIN_PASSWORD=ضع_هنا_كلمة_مرور_قوية_للإدارة
    ENABLE_IMAGE_PREVIEW_PROXY=true
