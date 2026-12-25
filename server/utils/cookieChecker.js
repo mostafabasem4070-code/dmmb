@@ -116,6 +116,57 @@ async function checkFacebookCookie(platformDiag) {
   };
 }
 
+function sanitizeRedirectPath(loc, base = 'https://www.instagram.com') {
+  if (!loc) return null;
+  try {
+    const u = new URL(loc, base);
+    return u.pathname.slice(0, 120);
+  } catch {
+    return String(loc).split('?')[0].slice(0, 120);
+  }
+}
+
+function classifyInstagramRedirect(loc, status) {
+  const path = sanitizeRedirectPath(loc, 'https://www.instagram.com') || '';
+  if (/\/(accounts\/login|login)/i.test(path)) {
+    return {
+      ok: false,
+      state: 'revoked',
+      httpStatus: status,
+      redirectPath: path,
+      message: 'انتهت صلاحية جلسة انستجرام (تم تحويل الطلب لصفحة تسجيل الدخول). صدّر كوكيز جديدة.',
+    };
+  }
+  if (/\/(accounts\/suspended|accounts\/disabled)/i.test(path)) {
+    return {
+      ok: false,
+      state: 'revoked',
+      httpStatus: status,
+      redirectPath: path,
+      message: 'الحساب المستخدم في كوكيز انستجرام موقوف أو مقيّد حالياً (Suspended).',
+    };
+  }
+  if (/\/(challenge|checkpoint|auth_platform|accounts\/confirm|integrity)/i.test(path)) {
+    return {
+      ok: false,
+      state: 'challenge',
+      httpStatus: status,
+      redirectPath: path,
+      message: `انستجرام يطلب تأكيداً أمنياً لهذا الحساب (${path}). افتحه في المتصفح وأكمل التحقق ثم أعد تصدير الكوكيز.`,
+    };
+  }
+  if (/\/(consent|privacy\/checks|terms)/i.test(path)) {
+    return {
+      ok: false,
+      state: 'challenge',
+      httpStatus: status,
+      redirectPath: path,
+      message: `انستجرام يطلب الموافقة على إشعار/شروط داخل المتصفح (${path}) قبل قبول الجلسة.`,
+    };
+  }
+  return null;
+}
+
 async function checkInstagramCookie(platformDiag) {
   const cookie = getCookieHeaderForDomain('instagram');
   if (!platformDiag.present) {
@@ -130,118 +181,130 @@ async function checkInstagramCookie(platformDiag) {
   }
 
   const csrf = extractCookieValue(cookie, 'csrftoken') || 'missing';
-  const res = await fetch('https://www.instagram.com/api/v1/accounts/current_user/?edit=true', {
-    method: 'GET',
-    headers: {
-      'User-Agent': DESKTOP_UA,
-      Accept: '*/*',
-      'Accept-Language': 'en-US,en;q=0.9',
-      'X-IG-App-ID': IG_WEB_APP_ID,
-      'X-CSRFToken': csrf,
-      'X-Requested-With': 'XMLHttpRequest',
-      'Sec-Fetch-Dest': 'empty',
-      'Sec-Fetch-Mode': 'cors',
-      'Sec-Fetch-Site': 'same-origin',
-      Referer: 'https://www.instagram.com/accounts/edit/',
-      Cookie: cookie,
-    },
-    redirect: 'manual',
-    signal: AbortSignal.timeout(12000),
-  });
+  let lastStatus = null;
+  let lastRedirectPath = null;
 
-  const loc = res.headers.get('location') || '';
-  if (/\/(accounts\/login|challenge)/i.test(loc)) {
-    return {
-      ok: false,
-      state: /challenge/i.test(loc) ? 'challenge' : 'revoked',
-      httpStatus: res.status,
-      message: /challenge/i.test(loc)
-        ? 'انستجرام يطلب تأكيد أمني (Challenge) لهذا الحساب من المتصفح.'
-        : 'انتهت صلاحية جلسة انستجرام (تم تحويل الطلب لصفحة تسجيل الدخول). صدّر كوكيز جديدة.',
-    };
-  }
-
-  if (res.status === 429) {
-    return {
-      ok: false,
-      state: 'rate_limited',
-      httpStatus: 429,
-      message: 'انستجرام فرض تقييداً مؤقتاً للطلبات (HTTP 429) — هذا لا يعني بالضرورة انتهاء الكوكيز.',
-    };
-  }
-
-  const rawText = await res.text();
-  let json = null;
+  // 1. Primary: Instagram Web authenticated endpoint (web_form_data)
+  //    Logged out => 302 /accounts/login/, Logged in => 200 JSON { form_data: { username } }
   try {
-    json = JSON.parse(rawText.replace(/^\s*for\s*\(\s*;\s*;\s*\)\s*;\s*/, ''));
+    const res = await fetch('https://www.instagram.com/api/v1/accounts/edit/web_form_data/', {
+      method: 'GET',
+      headers: {
+        'User-Agent': DESKTOP_UA,
+        Accept: '*/*',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'X-IG-App-ID': IG_WEB_APP_ID,
+        'X-CSRFToken': csrf,
+        'X-Requested-With': 'XMLHttpRequest',
+        'Sec-Fetch-Dest': 'empty',
+        'Sec-Fetch-Mode': 'cors',
+        'Sec-Fetch-Site': 'same-origin',
+        Referer: 'https://www.instagram.com/accounts/edit/',
+        Cookie: cookie,
+      },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(12000),
+    });
+
+    lastStatus = res.status;
+    const loc = res.headers.get('location') || '';
+    if (loc) {
+      lastRedirectPath = sanitizeRedirectPath(loc);
+      const classified = classifyInstagramRedirect(loc, res.status);
+      if (classified) return classified;
+    }
+
+    if (res.status === 429) {
+      return {
+        ok: false,
+        state: 'rate_limited',
+        httpStatus: 429,
+        message: 'انستجرام فرض تقييداً مؤقتاً للطلبات (HTTP 429) — هذا لا يعني بالضرورة انتهاء الكوكيز.',
+      };
+    }
+
+    if (res.status === 200) {
+      const rawText = await res.text();
+      let json = null;
+      try {
+        json = JSON.parse(rawText.replace(/^\s*for\s*\(\s*;\s*;\s*\)\s*;\s*/, ''));
+      } catch {
+        json = null;
+      }
+
+      const username = json?.form_data?.username || json?.user?.username;
+      if (username) {
+        return {
+          ok: true,
+          state: 'ok',
+          httpStatus: res.status,
+          accountHint: `@${username}`,
+          message: `جلسة انستجرام نشطة ومؤكدة (@${username}).`,
+        };
+      }
+      if (json?.status === 'ok') {
+        return {
+          ok: true,
+          state: 'ok',
+          httpStatus: res.status,
+          message: 'جلسة انستجرام نشطة ومؤكدة.',
+        };
+      }
+
+      const msg = String(json?.message || '').toLowerCase();
+      if (msg.includes('login_required') || msg.includes('user_has_logged_out') || json?.require_login) {
+        return {
+          ok: false,
+          state: 'revoked',
+          httpStatus: res.status,
+          message: 'رفض انستجرام الجلسة (login_required) — الكوكيز منتهية أو تم تسجيل الخروج منها.',
+        };
+      }
+      if (msg.includes('checkpoint') || msg.includes('challenge')) {
+        return {
+          ok: false,
+          state: 'challenge',
+          httpStatus: res.status,
+          message: 'انستجرام يطلب تأكيد الحساب أمنياً (Checkpoint/Challenge).',
+        };
+      }
+    } else if (res.status === 401 || res.status === 403) {
+      return {
+        ok: false,
+        state: 'revoked',
+        httpStatus: res.status,
+        message: `رفض انستجرام الجلسة (HTTP ${res.status}) — الكوكيز منتهية أو مرفوضة.`,
+      };
+    }
   } catch {
-    json = null;
+    // Fall through to HTML check
   }
 
-  if (res.ok && json?.user?.username) {
-    return {
-      ok: true,
-      state: 'ok',
-      httpStatus: res.status,
-      accountHint: `@${json.user.username}`,
-      message: `جلسة انستجرام نشطة ومؤكدة (@${json.user.username}).`,
-    };
-  }
-
-  const msg = String(json?.message || '').toLowerCase();
-  if (
-    res.status === 401 ||
-    res.status === 403 ||
-    msg.includes('login_required') ||
-    msg.includes('user_has_logged_out') ||
-    json?.require_login
-  ) {
-    return {
-      ok: false,
-      state: 'revoked',
-      httpStatus: res.status,
-      message: 'رفض انستجرام الجلسة (login_required) — الكوكيز منتهية أو تم تسجيل الخروج منها.',
-    };
-  }
-
-  if (msg.includes('checkpoint') || msg.includes('challenge')) {
-    return {
-      ok: false,
-      state: 'challenge',
-      httpStatus: res.status,
-      message: 'انستجرام يطلب تأكيد الحساب أمنياً (Checkpoint/Challenge).',
-    };
-  }
-
-  // Fallback check via HTML /accounts/edit/ redirect
-  if (!res.ok || !json) {
+  // 2. Fallback: Check /accounts/edit/ HTML page directly
+  try {
     const htmlRes = await fetch('https://www.instagram.com/accounts/edit/', {
       method: 'GET',
       headers: {
         'User-Agent': DESKTOP_UA,
-        Accept: 'text/html,application/xhtml+xml',
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'Sec-Fetch-Dest': 'document',
+        'Sec-Fetch-Mode': 'navigate',
+        'Sec-Fetch-Site': 'none',
         Cookie: cookie,
       },
       redirect: 'manual',
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(12000),
     });
+
+    lastStatus = htmlRes.status;
     const htmlLoc = htmlRes.headers.get('location') || '';
-    if (/accounts\/login/i.test(htmlLoc)) {
-      return {
-        ok: false,
-        state: 'revoked',
-        httpStatus: htmlRes.status,
-        message: 'انتهت صلاحية جلسة انستجرام (accounts/edit حُوّل لصفحة تسجيل الدخول).',
-      };
+    if (htmlLoc) {
+      lastRedirectPath = sanitizeRedirectPath(htmlLoc);
+      const classified = classifyInstagramRedirect(htmlLoc, htmlRes.status);
+      if (classified) return classified;
     }
-    if (/challenge/i.test(htmlLoc)) {
-      return {
-        ok: false,
-        state: 'challenge',
-        httpStatus: htmlRes.status,
-        message: 'انستجرام يطلب التحقق الأمني (Challenge) لهذا الحساب.',
-      };
-    }
+
     if (htmlRes.status === 429) {
       return {
         ok: false,
@@ -250,13 +313,46 @@ async function checkInstagramCookie(platformDiag) {
         message: 'انستجرام فرض تقييداً مؤقتاً للطلبات (HTTP 429).',
       };
     }
+
+    if (htmlRes.status === 200) {
+      const html = await htmlRes.text();
+      const actorMatch =
+        html.match(/"actorID"\s*:\s*"(\d+)"/) ||
+        html.match(/"viewerId"\s*:\s*"(\d+)"/) ||
+        html.match(/"USER_ID"\s*:\s*"(\d+)"/);
+      const usernameMatch = html.match(/"username"\s*:\s*"([A-Za-z0-9._]{1,30})"/);
+
+      if (actorMatch && actorMatch[1] !== '0') {
+        const hint = usernameMatch?.[1] ? `@${usernameMatch[1]}` : `UID: ${actorMatch[1]}`;
+        return {
+          ok: true,
+          state: 'ok',
+          httpStatus: htmlRes.status,
+          accountHint: hint,
+          message: `جلسة انستجرام نشطة ومؤكدة (${hint}).`,
+        };
+      }
+      if (actorMatch?.[1] === '0' || /"viewer"\s*:\s*null/.test(html)) {
+        return {
+          ok: false,
+          state: 'revoked',
+          httpStatus: htmlRes.status,
+          message: 'أعاد انستجرام صفحة غير مسجّلة الدخول — انتهت صلاحية جلسة الكوكيز.',
+        };
+      }
+    }
+  } catch {
+    // Fall through to honest error with redirectPath
   }
 
   return {
     ok: false,
     state: 'error',
-    httpStatus: res.status,
-    message: `تعذر تأكيد جلسة انستجرام (HTTP ${res.status}).`,
+    httpStatus: lastStatus,
+    redirectPath: lastRedirectPath,
+    message: lastRedirectPath
+      ? `تعذر تأكيد جلسة انستجرام (HTTP ${lastStatus} → ${lastRedirectPath}).`
+      : `تعذر تأكيد جلسة انستجرام (HTTP ${lastStatus}).`,
   };
 }
 
@@ -508,7 +604,10 @@ export async function checkPlatformCookieLive(platform) {
     logWarn('cookie_check', `[${target}] ${finalResult.message}`, {
       platform: target,
       statusCode: finalResult.httpStatus ?? null,
-      details: { state: finalResult.state },
+      details: {
+        state: finalResult.state,
+        ...(finalResult.redirectPath ? { redirectPath: finalResult.redirectPath } : {}),
+      },
     });
   }
 
