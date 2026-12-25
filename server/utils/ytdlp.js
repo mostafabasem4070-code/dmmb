@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { ensureDataDir, getCookiesFilePath } from './cookies.js';
+import { createTempCookiesCopy, ensureDataDir } from './cookies.js';
 import { registerMuxToken } from './muxer.js';
 
 const execFileAsync = promisify(execFile);
@@ -213,6 +213,7 @@ function getResolutionBadge(tier, fallbackNote = '') {
   if (tier >= 1440) return '2K QHD (1440p)';
   if (tier >= 1080) return '1080p Full HD';
   if (tier >= 720) return '720p HD';
+  if (tier >= 540) return '540p';
   if (tier >= 480) return '480p SD';
   if (tier >= 360) return '360p';
   if (tier >= 240) return '240p';
@@ -223,8 +224,15 @@ function getResolutionBadge(tier, fallbackNote = '') {
 function formatQualityLabel(f, tier) {
   const hasVideo = f.vcodec && f.vcodec !== 'none';
   const hasAudio = f.acodec && f.acodec !== 'none';
+  const fid = String(f.format_id || '').toLowerCase();
 
   if (hasVideo) {
+    if (hasAudio && !tier && fid === 'hd') {
+      return `HD مباشر من المصدر (${(f.ext || 'mp4').toUpperCase()} • فيديو + صوت • سريع)`;
+    }
+    if (hasAudio && !tier && fid === 'sd') {
+      return `SD مباشر من المصدر (${(f.ext || 'mp4').toUpperCase()} • فيديو + صوت • خفيف)`;
+    }
     const resLabel = getResolutionBadge(tier, f.format_note);
     if (!hasAudio) {
       return `${resLabel} (${(f.ext || 'mp4').toUpperCase()} • فيديو خام بدون صوت)`;
@@ -393,11 +401,15 @@ function normalizeSingleEntry(entry, fallbackPlatform) {
     return score;
   };
 
-  if (isYouTube && enableYoutubeMux && rawAudioOnly.length > 0) {
+  const enableDashMux = process.env.ENABLE_YOUTUBE_HD_MUX !== 'false';
+  const shouldMuxDash =
+    enableDashMux && rawVideoOnly.length > 0 && rawAudioOnly.length > 0;
+
+  if (shouldMuxDash) {
     const nonDubbedAudios = rawAudioOnly.filter((a) => !isDubbedAudioTrack(a));
     const audioPool = nonDubbedAudios.length > 0 ? nonDubbedAudios : rawAudioOnly;
 
-    // Pick best ORIGINAL stereo M4A (AAC mp4a, e.g. itag 140) and best ORIGINAL WebM (Opus, e.g. itag 251)
+    // Pick best ORIGINAL stereo M4A (AAC mp4a) and best ORIGINAL WebM (Opus)
     const m4aAudios = audioPool
       .filter((a) => a.ext === 'm4a' || String(a.acodec).startsWith('mp4a'))
       .sort((a, b) => scoreOriginalAudio(b) - scoreOriginalAudio(a));
@@ -410,7 +422,7 @@ function normalizeSingleEntry(entry, fallbackPlatform) {
     const bestM4a = m4aAudios[0] || allSorted[0];
     const bestWebm = webmAudios[0] || bestM4a;
 
-    // Group video-only streams by resolution tier (1080p, 720p, 480p, 1440p, 2160p, etc.)
+    // Group video-only DASH streams by resolution tier (1080p, 720p, 540p, 480p, 1440p, 2160p, etc.)
     // Preferring H.264 (avc1) MP4 for universal playback across all devices & browsers!
     const bestVideoPerTier = new Map();
     for (const v of rawVideoOnly) {
@@ -426,10 +438,12 @@ function normalizeSingleEntry(entry, fallbackPlatform) {
     }
 
     const muxedFormats = [];
-    const progressiveTiers = new Set(candidates.filter((c) => c.isProgressive).map((c) => c.tier));
+    const progressiveTiers = new Set(
+      candidates.filter((c) => c.isProgressive && c.tier > 0).map((c) => c.tier)
+    );
 
     for (const [tier, { v }] of bestVideoPerTier.entries()) {
-      // If a native progressive stream already exists at 360p (itag 18), wrap it too so VPS IP binding never fails
+      // Skip muxing when a native combined stream already exists at the exact same resolution tier
       if (progressiveTiers.has(tier)) continue;
 
       const useMp4 = (v.ext || '').toLowerCase() === 'mp4' && bestM4a;
@@ -468,22 +482,47 @@ function normalizeSingleEntry(entry, fallbackPlatform) {
       });
     }
 
-    // Wrap existing progressive YouTube formats (like 360p itag 18) & top clean ORIGINAL Audio formats with stream tokens
-    // Skip dubbed audio-only tracks and silent raw video-only tracks!
-    const wrappedExisting = [];
+    // Remove silent raw video-only tracks when muxed Video+Audio versions exist.
+    // On YouTube ONLY: also wrap native progressive/audio URLs via /api/stream/:token (IP-bound googlevideo.com).
+    // On Facebook / Instagram / others: keep native progressive `hd`/`sd` & audio URLs DIRECT from CDN (0 VPS bandwidth!).
+    const remaining = [];
     for (const c of candidates) {
       if (c.hasVideo && !c.hasAudio && muxedFormats.length > 0) {
         continue;
       }
       if (!c.hasVideo && c.hasAudio) {
         if (String(c.id).includes('drc')) continue;
-        // Skip dubbed audio-only tracks from the dropdown when original audio exists
         if (isDubbedAudioTrack({ format_note: c.label, format: c.label })) continue;
         if (nonDubbedAudios.length > 0) {
           const rawMatch = rawAudioOnly.find((r) => String(r.format_id) === String(c.id));
           if (rawMatch && isDubbedAudioTrack(rawMatch)) continue;
         }
       }
+
+      if (isYouTube) {
+        const token = registerMuxToken({
+          videoUrl: c.url,
+          audioUrl: null,
+          ext: c.ext,
+          title: entryTitle,
+          filesize: c.filesize,
+        });
+        remaining.push({
+          ...c,
+          directCdnUrl: c.url,
+          url: `/api/stream/${token}`,
+          previewStreamUrl: `/api/stream/${token}?inline=1`,
+          isServerStream: true,
+        });
+      } else {
+        remaining.push(c);
+      }
+    }
+
+    candidates = [...muxedFormats, ...remaining];
+  } else if (isYouTube && enableDashMux && rawAudioOnly.length > 0) {
+    // YouTube audio-only fallback: wrap URLs via /api/stream/:token
+    candidates = candidates.map((c) => {
       const token = registerMuxToken({
         videoUrl: c.url,
         audioUrl: null,
@@ -491,37 +530,47 @@ function normalizeSingleEntry(entry, fallbackPlatform) {
         title: entryTitle,
         filesize: c.filesize,
       });
-      wrappedExisting.push({
+      return {
         ...c,
         directCdnUrl: c.url,
         url: `/api/stream/${token}`,
         previewStreamUrl: `/api/stream/${token}?inline=1`,
         isServerStream: true,
-      });
-    }
-
-    candidates = [...muxedFormats, ...wrappedExisting];
+      };
+    });
   }
 
-  // Deduplicate by audio/video type + tier + ext
+  // Deduplicate by audio/video type + tier (preserving distinct Facebook `hd` and `sd` direct streams!) + ext
   const dedupMap = new Map();
   for (const f of candidates) {
-    const key = `${f.hasVideo ? 'v' : ''}${f.hasAudio ? 'a' : ''}_${f.tier || f.height || 'auto'}_${f.ext}`;
+    const fid = String(f.id || '').toLowerCase();
+    const tierKey =
+      f.tier || f.height || (fid === 'hd' ? 'direct_hd' : fid === 'sd' ? 'direct_sd' : 'auto');
+    const key = `${f.hasVideo ? 'v' : ''}${f.hasAudio ? 'a' : ''}_${tierKey}_${f.ext}`;
     const existing = dedupMap.get(key);
     if (!existing || (f.tbr || 0) > (existing.tbr || 0) || (f.filesize || 0) > (existing.filesize || 0)) {
       dedupMap.set(key, f);
     }
   }
 
+  const getSortRank = (f) => {
+    if (f.tier) return f.tier;
+    if (f.height) return f.height;
+    const fid = String(f.id || '').toLowerCase();
+    if (fid === 'hd') return 710;
+    if (fid === 'sd') return 350;
+    return 0;
+  };
+
   const sortedFormats = Array.from(dedupMap.values()).sort((a, b) => {
     // 1. Combined Video + Audio first!
     if (a.isProgressive !== b.isProgressive) return a.isProgressive ? -1 : 1;
     // 2. Video next, Audio-only after video
     if (a.hasVideo !== b.hasVideo) return a.hasVideo ? -1 : 1;
-    // 3. Prefer 1080p/720p MP4 at the very top, ordered by resolution descending
-    const tierA = a.tier || a.height || 0;
-    const tierB = b.tier || b.height || 0;
-    if (tierA !== tierB) return tierB - tierA;
+    // 3. Resolution descending (1080p -> 720p -> direct HD -> 540p -> 480p -> 360p -> direct SD)
+    const rankA = getSortRank(a);
+    const rankB = getSortRank(b);
+    if (rankA !== rankB) return rankB - rankA;
     // Prefer MP4 over WebM at identical resolution
     if (a.ext !== b.ext) return a.ext === 'mp4' || a.ext === 'm4a' ? -1 : 1;
     return (b.tbr || 0) - (a.tbr || 0);
@@ -555,13 +604,20 @@ function normalizeSingleEntry(entry, fallbackPlatform) {
   };
 }
 
+function sanitizeYtDlpStderr(raw) {
+  return String(raw || '')
+    .replace(/\r/g, '')
+    .trim()
+    .slice(0, 700);
+}
+
 async function runYtDlpOnce(targetUrl, options = {}) {
   const bin = await ensureYtDlpBinary();
-  const cookiesFile = getCookiesFilePath();
+  // Always use a disposable temp copy so yt-dlp NEVER overwrites/corrupts data/cookies.txt!
+  const tempCookiesFile = createTempCookiesCopy();
 
   const args = [
     '--dump-single-json',
-    '--no-warnings',
     '--no-download',
     '--no-check-certificates',
     '--geo-bypass',
@@ -572,24 +628,48 @@ async function runYtDlpOnce(targetUrl, options = {}) {
     `node:${process.execPath}`,
   ];
 
+  if (options.forceIpv4) {
+    args.push('-4');
+  }
+
+  if (process.env.YTDLP_PROXY && process.env.YTDLP_PROXY.trim()) {
+    args.push('--proxy', process.env.YTDLP_PROXY.trim());
+  }
+
   if (!options.allowPlaylist) {
     args.push('--playlist-end', String(options.maxItems || 20));
   }
 
-  if (cookiesFile) {
-    args.push('--cookies', cookiesFile);
+  if (tempCookiesFile) {
+    args.push('--cookies', tempCookiesFile);
   }
 
   args.push(targetUrl);
 
-  const { stdout } = await execFileAsync(bin, args, {
-    timeout: options.timeoutMs || 40000,
-    maxBuffer: 25 * 1024 * 1024,
-  });
+  try {
+    const { stdout } = await execFileAsync(bin, args, {
+      timeout: options.timeoutMs || 40000,
+      maxBuffer: 25 * 1024 * 1024,
+    });
 
-  // Strip UTF-8 BOM if present on Windows stdout
-  const cleanStdout = stdout.charCodeAt(0) === 0xfeff ? stdout.slice(1) : stdout;
-  return JSON.parse(cleanStdout);
+    // Strip UTF-8 BOM if present on Windows stdout
+    const cleanStdout = stdout.charCodeAt(0) === 0xfeff ? stdout.slice(1) : stdout;
+    return JSON.parse(cleanStdout);
+  } catch (err) {
+    err.ytdlpStderr = sanitizeYtDlpStderr(err.stderr);
+    err.usedCookies = Boolean(tempCookiesFile);
+    err.usedIpv4 = Boolean(options.forceIpv4);
+    err.usedProxy = Boolean(process.env.YTDLP_PROXY && process.env.YTDLP_PROXY.trim());
+    throw err;
+  } finally {
+    if (tempCookiesFile) {
+      try {
+        fs.unlinkSync(tempCookiesFile);
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+  }
 }
 
 export async function extractWithYtDlp(targetUrl, options = {}) {
@@ -597,20 +677,38 @@ export async function extractWithYtDlp(targetUrl, options = {}) {
   try {
     data = await runYtDlpOnce(targetUrl, options);
   } catch (firstErr) {
-    const lastCheckMs = engineState.latestCheckedAt
-      ? Date.now() - new Date(engineState.latestCheckedAt).getTime()
-      : Infinity;
+    const stderrLower = String(firstErr.ytdlpStderr || firstErr.message || '').toLowerCase();
+    const isBotOrIpIssue =
+      stderrLower.includes('not a bot') ||
+      stderrLower.includes('confirm you') ||
+      stderrLower.includes('403') ||
+      stderrLower.includes('429');
 
-    if (engineState.autoUpdateEnabled && lastCheckMs > 2 * 60 * 60 * 1000) {
-      const updateResult = await checkAndUpdateYtDlp().catch(() => ({ updated: false }));
-      if (updateResult?.updated) {
-        console.log('[Self-Healing] Retrying extraction right after engine hotfix update...');
-        data = await runYtDlpOnce(targetUrl, options);
+    // Retry once over IPv4 (-4) if YouTube/platform flagged the IPv6 datacenter address
+    if (isBotOrIpIssue && !options.forceIpv4) {
+      try {
+        data = await runYtDlpOnce(targetUrl, { ...options, forceIpv4: true });
+      } catch (ipv4Err) {
+        firstErr = ipv4Err;
+      }
+    }
+
+    if (!data) {
+      const lastCheckMs = engineState.latestCheckedAt
+        ? Date.now() - new Date(engineState.latestCheckedAt).getTime()
+        : Infinity;
+
+      if (engineState.autoUpdateEnabled && lastCheckMs > 2 * 60 * 60 * 1000) {
+        const updateResult = await checkAndUpdateYtDlp().catch(() => ({ updated: false }));
+        if (updateResult?.updated) {
+          console.log('[Self-Healing] Retrying extraction right after engine hotfix update...');
+          data = await runYtDlpOnce(targetUrl, options);
+        } else {
+          throw firstErr;
+        }
       } else {
         throw firstErr;
       }
-    } else {
-      throw firstErr;
     }
   }
 

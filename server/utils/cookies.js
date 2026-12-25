@@ -1,4 +1,6 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -170,10 +172,19 @@ export function getCookiesStatus() {
   const sessions = {
     instagram: names.instagram.has('sessionid'),
     facebook: names.facebook.has('c_user') && names.facebook.has('xs'),
-    youtube: names.youtube.has('SID') || names.youtube.has('__Secure-3PSID') || names.youtube.has('LOGIN_INFO'),
+    youtube:
+      names.youtube.has('LOGIN_INFO') ||
+      names.youtube.has('__Secure-1PSID') ||
+      names.youtube.has('__Secure-3PSID') ||
+      names.youtube.has('SID'),
     tiktok: names.tiktok.has('sessionid') || names.tiktok.has('sid_tt'),
     twitter: names.twitter.has('auth_token'),
   };
+
+  // Key names only (never values!) to help diagnose expired/incomplete YouTube cookies in /admin logs
+  const youtubeKeys = Array.from(names.youtube).filter((k) =>
+    ['LOGIN_INFO', 'SID', 'HSID', 'SSID', 'APISID', 'SAPISID', '__Secure-1PSID', '__Secure-3PSID', '__Secure-1PSIDTS', '__Secure-3PSIDTS', 'VISITOR_INFO1_LIVE'].includes(k)
+  );
 
   const stat = fs.statSync(filePath);
   return {
@@ -181,8 +192,21 @@ export function getCookiesStatus() {
     domains: Array.from(domains),
     counts,
     sessions,
+    youtubeKeys,
     updatedAt: stat.mtime.toISOString(),
   };
+}
+
+/**
+ * Creates a disposable copy of cookies.txt inside os.tmpdir() for a single yt-dlp invocation.
+ * Prevents yt-dlp from overwriting/corrupting/clearing the saved data/cookies.txt on disk!
+ */
+export function createTempCookiesCopy() {
+  const src = getCookiesFilePath();
+  if (!src) return null;
+  const tmpPath = path.join(os.tmpdir(), `snapflow-cookies-${crypto.randomBytes(6).toString('hex')}.txt`);
+  fs.copyFileSync(src, tmpPath);
+  return tmpPath;
 }
 
 export function getCookieHeaderForDomain(domainKeyword) {

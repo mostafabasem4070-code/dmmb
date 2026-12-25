@@ -1,3 +1,4 @@
+import { getCookiesStatus } from '../utils/cookies.js';
 import { registerMuxToken } from '../utils/muxer.js';
 import {
   detectPlatformInfo,
@@ -198,15 +199,48 @@ export async function extractMediaRouter({ input, mode = 'auto', platformHint = 
       contentType: info.subtype,
     });
   } catch (err) {
-    const msg = String(err.stderr || err.message || '');
-    if (msg.includes('Sign in to confirm you’re not a bot') || msg.includes('confirm you')) {
-      throw new Error(
-        'يوتيوب يطلب التحقق من IP السيرفر (شائع في سيرفرات VPS). يمكنك حل ذلك فوراً بإضافة كوكيز يوتيوب في زر (إعدادات السيرفر) بالأعلى.'
+    const rawStderr = String(err.ytdlpStderr || err.stderr || err.message || '');
+    const cookieStatus = getCookiesStatus();
+    const hasYtSession = Boolean(cookieStatus.sessions?.youtube);
+    const ytKeys = cookieStatus.youtubeKeys || [];
+
+    const makeError = (message) => {
+      const wrapped = new Error(message);
+      wrapped.platform = info.platform;
+      wrapped.details = {
+        detectedPlatform: info.platform,
+        hasYoutubeSession: hasYtSession,
+        youtubeCookieKeys: ytKeys,
+        hasRotationToken: ytKeys.includes('__Secure-1PSIDTS') || ytKeys.includes('__Secure-3PSIDTS'),
+        usedIpv4Retry: Boolean(err.usedIpv4),
+        usedProxy: Boolean(err.usedProxy),
+        ytdlpStderr: rawStderr.slice(0, 700) || null,
+      };
+      return wrapped;
+    };
+
+    if (
+      rawStderr.includes('Sign in to confirm you’re not a bot') ||
+      rawStderr.includes("Sign in to confirm you're not a bot") ||
+      rawStderr.includes('confirm you')
+    ) {
+      if (hasYtSession) {
+        throw makeError(
+          'رغم وجود كوكيز يوتيوب، رفض يوتيوب الطلب من IP السيرفر (غالباً بسبب تدوير/انتهاء صلاحية __Secure-1PSIDTS أو تقييد IP الداتا سنتر). صدّر كوكيز جديدة من نافذة تصفح خفي (Incognito) وأغلقها فوراً ثم ارفعها في /admin.'
+        );
+      }
+      throw makeError(
+        'يوتيوب يطلب التحقق من IP السيرفر (شائع في سيرفرات VPS). أضف كوكيز يوتيوب مسجَّلة الدخول من لوحة الإدارة /admin.'
       );
     }
-    if (msg.includes('Private video') || msg.includes('login required')) {
-      throw new Error('هذا المحتوى خاص أو يتطلب تسجيل الدخول للوصول إليه.');
+    if (rawStderr.includes('cookies are no longer valid') || rawStderr.includes('rotated')) {
+      throw makeError(
+        'كوكيز يوتيوب المحفوظة انتهت صلاحيتها أو تم تدويرها. صدّر ملفاً جديداً من نافذة تصفح خفي (Incognito) وارفعه في /admin.'
+      );
     }
-    throw new Error('تعذر استخراج الوسائط من هذا الرابط. تأكد من صحة الرابط وأن المحتوى عام.');
+    if (rawStderr.includes('Private video') || rawStderr.includes('login required')) {
+      throw makeError('هذا المحتوى خاص أو يتطلب تسجيل الدخول للوصول إليه.');
+    }
+    throw makeError('تعذر استخراج الوسائط من هذا الرابط. تأكد من صحة الرابط وأن المحتوى عام.');
   }
 }

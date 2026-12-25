@@ -131,15 +131,18 @@ app.post('/api/extract', apiLimiter, async (req, res) => {
     });
   } catch (err) {
     const durationMs = Date.now() - startedAt;
+    const cookieStatus = getCookiesStatus();
     logError('api_extract', err.message || 'حدث خطأ أثناء استخراج الرابط.', {
       url: url.trim(),
       mode,
-      platform: platformHint,
+      platform: err.platform || platformHint,
       statusCode: 422,
       ip: req.ip,
       details: {
         durationMs,
-        cookiesStatus: getCookiesStatus().sessions,
+        cookiesStatus: cookieStatus.sessions,
+        youtubeCookieKeys: cookieStatus.youtubeKeys || [],
+        ...(err.details || {}),
         stack: err.stack?.split('\n').slice(0, 6),
       },
     });
