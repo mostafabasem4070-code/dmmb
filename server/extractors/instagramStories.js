@@ -1,4 +1,4 @@
-import { getCookieHeaderForDomain } from '../utils/cookies.js';
+import { getCookieHeaderForDomain, savePlatformCheckResult } from '../utils/cookies.js';
 import { logError, logWarn } from '../utils/logger.js';
 import { extractWithYtDlp } from '../utils/ytdlp.js';
 
@@ -816,6 +816,14 @@ export async function extractInstagramStories(targetUrl) {
   });
 
   if (sessionExpired) {
+    if (savedCookies && /sessionid=/i.test(savedCookies)) {
+      savePlatformCheckResult('instagram', {
+        ok: false,
+        state: 'revoked',
+        source: 'auto_extract',
+        message: 'تم اكتشاف انتهاء/تقييد جلسة انستجرام تلقائياً أثناء استخراج ستوري (Login required).',
+      });
+    }
     throw new Error(
       'انتهت صلاحية جلسة انستجرام المحفوظة على السيرفر أو تم تقييدها من IP السيرفر (Login required). حدّث كوكيز انستجرام من لوحة /admin.'
     );

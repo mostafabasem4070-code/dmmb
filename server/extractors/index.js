@@ -1,4 +1,4 @@
-import { getCookiesStatus } from '../utils/cookies.js';
+import { getCookiesStatus, savePlatformCheckResult } from '../utils/cookies.js';
 import { registerMuxToken } from '../utils/muxer.js';
 import {
   detectPlatformInfo,
@@ -225,6 +225,12 @@ export async function extractMediaRouter({ input, mode = 'auto', platformHint = 
       rawStderr.includes('confirm you')
     ) {
       if (hasYtSession) {
+        savePlatformCheckResult('youtube', {
+          ok: false,
+          state: 'revoked',
+          source: 'auto_extract',
+          message: 'رفض يوتيوب الجلسة تلقائياً أثناء الاستخراج (bot check / تدوير __Secure-1PSIDTS). صدّر كوكيز جديدة من نافذة خفية.',
+        });
         throw makeError(
           'رغم وجود كوكيز يوتيوب، رفض يوتيوب الطلب من IP السيرفر (غالباً بسبب تدوير/انتهاء صلاحية __Secure-1PSIDTS أو تقييد IP الداتا سنتر). صدّر كوكيز جديدة من نافذة تصفح خفي (Incognito) وأغلقها فوراً ثم ارفعها في /admin.'
         );
@@ -234,6 +240,12 @@ export async function extractMediaRouter({ input, mode = 'auto', platformHint = 
       );
     }
     if (rawStderr.includes('cookies are no longer valid') || rawStderr.includes('rotated')) {
+      savePlatformCheckResult('youtube', {
+        ok: false,
+        state: 'revoked',
+        source: 'auto_extract',
+        message: 'اكتُشف تلقائياً أن كوكيز يوتيوب انتهت صلاحيتها أو تم تدويرها (cookies are no longer valid).',
+      });
       throw makeError(
         'كوكيز يوتيوب المحفوظة انتهت صلاحيتها أو تم تدويرها. صدّر ملفاً جديداً من نافذة تصفح خفي (Incognito) وارفعه في /admin.'
       );

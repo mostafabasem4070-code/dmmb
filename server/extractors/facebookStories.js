@@ -1,4 +1,4 @@
-import { getCookieHeaderForDomain } from '../utils/cookies.js';
+import { getCookieHeaderForDomain, savePlatformCheckResult } from '../utils/cookies.js';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -176,10 +176,18 @@ export async function extractFacebookStories(targetUrl) {
   const bucket = await resolveBucket(targetUrl, cookie);
 
   if (bucket.loggedOut) {
+    if (hasSession) {
+      savePlatformCheckResult('facebook', {
+        ok: false,
+        state: 'revoked',
+        source: 'auto_extract',
+        message: 'تم اكتشاف انتهاء جلسة فيسبوك تلقائياً أثناء محاولة استخراج ستوري (تحويل لصفحة الدخول/التأكيد).',
+      });
+    }
     throw new Error(
       hasSession
-        ? 'انتهت صلاحية جلسة فيسبوك المحفوظة على السيرفر (تم تسجيل الخروج). صدّر كوكيز جديدة من الحساب الثانوي وأضفها من زر (إعدادات السيرفر).'
-        : 'فيسبوك لا يعرض القصص بدون جلسة. أضف كوكيز حساب فيسبوك ثانوي مرة واحدة من زر (إعدادات السيرفر) في أعلى الصفحة.'
+        ? 'انتهت صلاحية جلسة فيسبوك المحفوظة على السيرفر (تم تسجيل الخروج). صدّر كوكيز جديدة من الحساب الثانوي وأضفها من لوحة /admin.'
+        : 'فيسبوك لا يعرض القصص بدون جلسة. أضف كوكيز حساب فيسبوك ثانوي مرة واحدة من لوحة /admin.'
     );
   }
   if (!bucket.bucketId) {
@@ -192,8 +200,16 @@ export async function extractFacebookStories(targetUrl) {
 
   const { html: storyHtml, loggedOut } = await getHtml(`https://www.facebook.com/stories/${bucket.bucketId}/`, cookie);
   if (loggedOut) {
+    if (hasSession) {
+      savePlatformCheckResult('facebook', {
+        ok: false,
+        state: 'revoked',
+        source: 'auto_extract',
+        message: 'طلب فيسبوك تسجيل الدخول تلقائياً أثناء فتح عارض القصص — جلسة فيسبوك لم تعد صالحة.',
+      });
+    }
     throw new Error(
-      'فيسبوك يطلب تسجيل الدخول لعرض القصص. أضف كوكيز حساب فيسبوك ثانوي من (إعدادات السيرفر) ثم أعد المحاولة.'
+      'فيسبوك يطلب تسجيل الدخول لعرض القصص. حدّث كوكيز حساب فيسبوك الثانوي من لوحة /admin ثم أعد المحاولة.'
     );
   }
 

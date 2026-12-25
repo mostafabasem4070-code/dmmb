@@ -17,7 +17,13 @@ import {
   revokeAdminToken,
   verifyAdminPassword,
 } from './utils/adminAuth.js';
-import { getCookiesStatus, saveCookiesContent } from './utils/cookies.js';
+import {
+  SUPPORTED_PLATFORMS,
+  deletePlatformCookies,
+  getCookiesStatus,
+  saveCookiesContent,
+} from './utils/cookies.js';
+import { checkAllCookiesLive, checkPlatformCookieLive } from './utils/cookieChecker.js';
 import { clearLogs, getLogs, logError, logInfo, logWarn } from './utils/logger.js';
 import { resolveFfmpegBinary, streamYoutubeMux } from './utils/muxer.js';
 import { validatePublicUrl } from './utils/platform.js';
@@ -345,8 +351,10 @@ app.post('/api/admin/cookies', requireAdminAuth, apiLimiter, (req, res) => {
     return res.json({
       ok: true,
       message: status.active
-        ? `تم حفظ ودمج الكوكيز لمرة واحدة بنجاح (${status.domains.join(' + ')})! ستعمل تلقائياً لجميع الزوار.`
-        : 'تم مسح ملف الكوكيز بنجاح.',
+        ? status.warnings?.length
+          ? `تم حفظ الكوكيز (${status.domains.join(' + ')}) مع وجود ${status.warnings.length} تحذير — راجع البطاقات بالأسفل.`
+          : `تم حفظ ودمج الكوكيز لمرة واحدة بنجاح (${status.domains.join(' + ')})! ستعمل تلقائياً لجميع الزوار.`
+        : 'تم مسح ملف الكوكيز بالكامل بنجاح.',
       ...status,
     });
   } catch (err) {
@@ -357,6 +365,70 @@ app.post('/api/admin/cookies', requireAdminAuth, apiLimiter, (req, res) => {
     return res.status(400).json({
       ok: false,
       error: err.message || 'تعذر حفظ الكوكيز.',
+    });
+  }
+});
+
+app.post('/api/admin/cookies/check', requireAdminAuth, apiLimiter, async (req, res) => {
+  const target = String(req.body?.platform || 'all').toLowerCase();
+  try {
+    if (target === 'all') {
+      const { results, cookies } = await checkAllCookiesLive();
+      return res.json({
+        ok: true,
+        results,
+        cookies,
+        message: 'تم فحص جميع الجلسات المضافة وتحديث حالتها الفعلية.',
+      });
+    }
+
+    if (!SUPPORTED_PLATFORMS.includes(target)) {
+      return res.status(400).json({ ok: false, error: 'اسم المنصة غير مدعوم.' });
+    }
+
+    const result = await checkPlatformCookieLive(target);
+    const cookies = getCookiesStatus();
+    return res.json({
+      ok: true,
+      result,
+      cookies,
+      message: result.message,
+    });
+  } catch (err) {
+    logError('cookie_check', err.message || 'تعذر فحص الكوكيز حالياً.', {
+      platform: target,
+      ip: req.ip,
+      statusCode: 500,
+    });
+    return res.status(500).json({
+      ok: false,
+      error: err.message || 'تعذر فحص الكوكيز حالياً.',
+    });
+  }
+});
+
+app.delete('/api/admin/cookies/:platform', requireAdminAuth, apiLimiter, (req, res) => {
+  const target = String(req.params.platform || '').toLowerCase();
+  try {
+    const status = deletePlatformCookies(target);
+    logInfo('admin_cookies', `تم حذف كوكيز منصة ${target} فقط`, {
+      platform: target,
+      ip: req.ip,
+    });
+    return res.json({
+      ok: true,
+      message: `تم حذف كوكيز ${target} بنجاح دون المساس بباقي المنصات.`,
+      cookies: status,
+    });
+  } catch (err) {
+    logError('admin_cookies', err.message || 'تعذر حذف كوكيز المنصة.', {
+      platform: target,
+      ip: req.ip,
+      statusCode: 400,
+    });
+    return res.status(400).json({
+      ok: false,
+      error: err.message || 'تعذر حذف كوكيز المنصة.',
     });
   }
 });

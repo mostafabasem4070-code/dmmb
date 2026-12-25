@@ -24,6 +24,10 @@ import {
   FileWarning,
   Upload,
   FileText,
+  Clock,
+  ShieldAlert,
+  Sparkles,
+  XCircle,
 } from 'lucide-react';
 
 const TOKEN_STORAGE_KEY = 'snapflow_admin_token';
@@ -52,6 +56,125 @@ function formatDate(iso) {
   }
 }
 
+function formatShortDate(iso) {
+  if (!iso) return '—';
+  try {
+    return new Date(iso).toLocaleDateString('ar-EG', {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+    });
+  } catch {
+    return iso;
+  }
+}
+
+function formatRelativeExpiry(secondsLeft) {
+  if (secondsLeft === null || secondsLeft === undefined) return 'جلسة متصفح';
+  const abs = Math.abs(secondsLeft);
+  const days = Math.floor(abs / 86400);
+  const hours = Math.floor((abs % 86400) / 3600);
+  const mins = Math.max(1, Math.floor((abs % 3600) / 60));
+
+  let span = '';
+  if (days >= 2) span = `${days} يوماً`;
+  else if (days === 1) span = hours > 0 ? `يوم و ${hours} س` : 'يوم واحد';
+  else if (hours >= 1) span = `${hours} ساعة`;
+  else span = `${mins} دقيقة`;
+
+  return secondsLeft <= 0 ? `منتهي منذ ${span}` : `متبقي ${span}`;
+}
+
+const PLATFORM_LABELS = {
+  facebook: 'فيسبوك',
+  instagram: 'انستجرام',
+  youtube: 'يوتيوب',
+  tiktok: 'تيك توك',
+  twitter: 'تويتر / X',
+};
+
+function getPlatformStateStyle(diag) {
+  const state = diag?.state || 'missing';
+  if (state === 'active' && diag?.verified) {
+    return {
+      label: 'نشطة وموثّقة',
+      card: 'border-emerald-500/35 bg-emerald-500/[0.04]',
+      badge: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30',
+      Icon: CheckCircle2,
+      iconColor: 'text-emerald-500',
+    };
+  }
+  if (state === 'active') {
+    return {
+      label: 'محفوظة (لم تُفحص)',
+      card: 'border-sky-500/30 bg-sky-500/[0.04]',
+      badge: 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/25',
+      Icon: Info,
+      iconColor: 'text-sky-500',
+    };
+  }
+  if (state === 'expiring_soon') {
+    return {
+      label: 'تنتهي قريباً',
+      card: 'border-amber-500/40 bg-amber-500/[0.05]',
+      badge: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30',
+      Icon: Clock,
+      iconColor: 'text-amber-500',
+    };
+  }
+  if (state === 'warning') {
+    return {
+      label: 'نشطة مع تحذير',
+      card: 'border-amber-500/40 bg-amber-500/[0.05]',
+      badge: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30',
+      Icon: AlertTriangle,
+      iconColor: 'text-amber-500',
+    };
+  }
+  if (state === 'incomplete') {
+    return {
+      label: 'ناقصة (بدون جلسة)',
+      card: 'border-orange-500/35 bg-orange-500/[0.05]',
+      badge: 'bg-orange-500/15 text-orange-700 dark:text-orange-300 border-orange-500/30',
+      Icon: ShieldAlert,
+      iconColor: 'text-orange-500',
+    };
+  }
+  if (state === 'expired') {
+    return {
+      label: 'منتهية الصلاحية',
+      card: 'border-rose-500/40 bg-rose-500/[0.06]',
+      badge: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30',
+      Icon: XCircle,
+      iconColor: 'text-rose-500',
+    };
+  }
+  if (state === 'revoked') {
+    return {
+      label: 'مرفوضة / تم الخروج',
+      card: 'border-rose-500/45 bg-rose-500/[0.07]',
+      badge: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/35',
+      Icon: XCircle,
+      iconColor: 'text-rose-500',
+    };
+  }
+  return {
+    label: 'غير مضاف',
+    card: 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40',
+    badge: 'bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border-slate-300/60 dark:border-slate-700',
+    Icon: Info,
+    iconColor: 'text-slate-400',
+  };
+}
+
+const KEY_STATUS_META = {
+  valid: { label: 'صالح', cls: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' },
+  expiring_soon: { label: 'ينتهي قريباً', cls: 'bg-amber-500/15 text-amber-700 dark:text-amber-300' },
+  expired: { label: 'منتهي', cls: 'bg-rose-500/15 text-rose-700 dark:text-rose-300' },
+  session: { label: 'جلسة', cls: 'bg-sky-500/15 text-sky-700 dark:text-sky-300' },
+  missing: { label: 'غير موجود', cls: 'bg-slate-200/70 dark:bg-slate-800 text-slate-500 dark:text-slate-400' },
+};
+
 function analyzeCookieTextLocally(rawText) {
   const detectGroup = (domain) => {
     const d = String(domain || '').toLowerCase();
@@ -63,8 +186,17 @@ function analyzeCookieTextLocally(rawText) {
     return null;
   };
 
+  const nowSec = Math.floor(Date.now() / 1000);
   const counts = {};
+  const expiredCounts = {};
   const names = {
+    instagram: new Set(),
+    facebook: new Set(),
+    youtube: new Set(),
+    tiktok: new Set(),
+    twitter: new Set(),
+  };
+  const expiredNames = {
     instagram: new Set(),
     facebook: new Set(),
     youtube: new Set(),
@@ -76,18 +208,28 @@ function analyzeCookieTextLocally(rawText) {
   const trimmedAll = String(rawText || '').trim();
   if (!trimmedAll) return null;
 
+  const recordCookie = (domain, name, rawExpiry) => {
+    const g = detectGroup(domain);
+    if (!g) {
+      ignoredOther++;
+      return;
+    }
+    counts[g] = (counts[g] || 0) + 1;
+    if (name) names[g].add(name);
+    let exp = Number(rawExpiry || 0);
+    if (exp > 1e12) exp = Math.floor(exp / 1000);
+    if (exp > 0 && exp <= nowSec) {
+      expiredCounts[g] = (expiredCounts[g] || 0) + 1;
+      if (name) expiredNames[g].add(name);
+    }
+  };
+
   if (trimmedAll.startsWith('[') || trimmedAll.startsWith('{')) {
     try {
       const parsed = JSON.parse(trimmedAll);
       const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed.cookies) ? parsed.cookies : [];
       for (const c of list) {
-        const g = detectGroup(c.domain);
-        if (!g) {
-          ignoredOther++;
-          continue;
-        }
-        counts[g] = (counts[g] || 0) + 1;
-        if (c.name) names[g].add(c.name);
+        recordCookie(c.domain, c.name, c.expirationDate);
       }
     } catch {
       // fall through
@@ -98,30 +240,49 @@ function analyzeCookieTextLocally(rawText) {
       if (!t || (t.startsWith('#') && !t.startsWith('#HttpOnly_'))) continue;
       const parts = t.replace(/^#HttpOnly_/, '').split('\t');
       if (parts.length >= 7) {
-        const g = detectGroup(parts[0]);
-        if (!g) {
-          ignoredOther++;
-          continue;
-        }
-        counts[g] = (counts[g] || 0) + 1;
-        if (parts[5]) names[g].add(parts[5]);
+        recordCookie(parts[0], parts[5], parts[4]);
       }
     }
   }
 
   const totalSupported = Object.values(counts).reduce((a, b) => a + b, 0);
-  if (totalSupported === 0) return { totalSupported: 0, ignoredOther, counts: {}, sessions: {} };
+  if (totalSupported === 0) return { totalSupported: 0, ignoredOther, counts: {}, sessions: {}, expiredCounts: {}, warnings: [] };
+
+  const warnings = [];
+  const hasYtRot = names.youtube.has('__Secure-1PSIDTS') || names.youtube.has('__Secure-3PSIDTS');
+  if (counts.youtube && !hasYtRot) {
+    warnings.push('ملف يوتيوب لا يحتوي على __Secure-1PSIDTS أو __Secure-3PSIDTS — قد يرفضه يوتيوب من IP السيرفر.');
+  }
+  for (const [p, expCnt] of Object.entries(expiredCounts)) {
+    if (expCnt > 0) {
+      warnings.push(`يوجد ${expCnt} كوكيز منتهي الصلاحية داخل ${PLATFORM_LABELS[p] || p}.`);
+    }
+  }
+  if (expiredNames.instagram.has('sessionid')) warnings.push('مفتاح sessionid لانستجرام منتهي الصلاحية بالفعل!');
+  if (expiredNames.facebook.has('xs') || expiredNames.facebook.has('c_user')) {
+    warnings.push('مفتاح جلسة فيسبوك (c_user أو xs) منتهي الصلاحية بالفعل!');
+  }
 
   return {
     totalSupported,
     ignoredOther,
     counts,
+    expiredCounts,
+    warnings,
     sessions: {
-      instagram: names.instagram.has('sessionid'),
-      facebook: names.facebook.has('c_user') && names.facebook.has('xs'),
-      youtube: names.youtube.has('SID') || names.youtube.has('__Secure-3PSID') || names.youtube.has('LOGIN_INFO'),
+      instagram: names.instagram.has('sessionid') && !expiredNames.instagram.has('sessionid'),
+      facebook:
+        names.facebook.has('c_user') &&
+        names.facebook.has('xs') &&
+        !expiredNames.facebook.has('c_user') &&
+        !expiredNames.facebook.has('xs'),
+      youtube:
+        names.youtube.has('SID') ||
+        names.youtube.has('__Secure-3PSID') ||
+        names.youtube.has('__Secure-1PSID') ||
+        names.youtube.has('LOGIN_INFO'),
       tiktok: names.tiktok.has('sessionid') || names.tiktok.has('sid_tt'),
-      twitter: names.twitter.has('auth_token'),
+      twitter: names.twitter.has('auth_token') && !expiredNames.twitter.has('auth_token'),
     },
   };
 }
@@ -158,6 +319,9 @@ export default function AdminPage({ darkMode, setDarkMode }) {
   const [cookiePreview, setCookiePreview] = useState(null);
   const [cookieSaving, setCookieSaving] = useState(false);
   const [cookieFeedback, setCookieFeedback] = useState(null);
+  const [checkingPlatform, setCheckingPlatform] = useState(null); // 'all' | platformKey | null
+  const [deletingPlatform, setDeletingPlatform] = useState(null);
+  const [expandedPlatform, setExpandedPlatform] = useState(null);
 
   // Engine update state
   const [updatingEngine, setUpdatingEngine] = useState(false);
@@ -313,6 +477,66 @@ export default function AdminPage({ darkMode, setDarkMode }) {
       setCookieFeedback({ type: 'error', text: err.message });
     } finally {
       setCookieSaving(false);
+    }
+  };
+
+  const handleCheckCookies = async (platform = 'all') => {
+    setCheckingPlatform(platform);
+    setCookieFeedback(null);
+    try {
+      const res = await fetch('/api/admin/cookies/check', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ platform }),
+      });
+      if (res.status === 401) {
+        handleLogout();
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'تعذر فحص الكوكيز.');
+      if (data.cookies) {
+        setOverview((prev) => (prev ? { ...prev, cookies: data.cookies } : prev));
+      }
+      const hasIssue =
+        platform === 'all'
+          ? (data.cookies?.summary?.expired || 0) + (data.cookies?.summary?.revoked || 0) > 0
+          : !data.result?.ok || data.result?.state === 'warning';
+      setCookieFeedback({
+        type: hasIssue ? 'warning' : 'success',
+        text: data.message,
+      });
+      fetchDashboardData();
+    } catch (err) {
+      setCookieFeedback({ type: 'error', text: err.message });
+    } finally {
+      setCheckingPlatform(null);
+    }
+  };
+
+  const handleDeleteSinglePlatform = async (platform) => {
+    const label = PLATFORM_LABELS[platform] || platform;
+    if (!window.confirm(`هل تريد حذف كوكيز ${label} فقط دون المساس بباقي المنصات؟`)) return;
+    setDeletingPlatform(platform);
+    setCookieFeedback(null);
+    try {
+      const res = await fetch(`/api/admin/cookies/${encodeURIComponent(platform)}`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      });
+      if (res.status === 401) {
+        handleLogout();
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'تعذر حذف كوكيز المنصة.');
+      setCookieFeedback({ type: 'success', text: `تم حذف كوكيز ${label} بنجاح.` });
+      if (expandedPlatform === platform) setExpandedPlatform(null);
+      fetchDashboardData();
+    } catch (err) {
+      setCookieFeedback({ type: 'error', text: err.message });
+    } finally {
+      setDeletingPlatform(null);
     }
   };
 
@@ -554,14 +778,49 @@ export default function AdminPage({ darkMode, setDarkMode }) {
           <div className="p-4 rounded-2xl bg-white/85 dark:bg-slate-900/85 border border-slate-200 dark:border-slate-800">
             <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
               <span>جلسات الكوكيز النشطة</span>
-              <KeyRound className="w-4 h-4 text-emerald-500" />
+              <KeyRound
+                className={`w-4 h-4 ${
+                  (cookies.summary?.expired || 0) + (cookies.summary?.revoked || 0) > 0
+                    ? 'text-rose-500'
+                    : (cookies.summary?.issuesCount || 0) > 0
+                      ? 'text-amber-500'
+                      : 'text-emerald-500'
+                }`}
+              />
             </div>
-            <p className="mt-2 text-2xl font-black text-emerald-600 dark:text-emerald-400">
-              {cookies.sessions
-                ? Object.values(cookies.sessions).filter(Boolean).length
-                : 0}
-              <span className="text-xs font-bold text-slate-400 mr-1">/ 3</span>
+            <p
+              className={`mt-2 text-2xl font-black ${
+                (cookies.summary?.expired || 0) + (cookies.summary?.revoked || 0) > 0
+                  ? 'text-rose-600 dark:text-rose-400'
+                  : 'text-emerald-600 dark:text-emerald-400'
+              }`}
+            >
+              {cookies.summary
+                ? cookies.summary.active
+                : cookies.sessions
+                  ? Object.values(cookies.sessions).filter(Boolean).length
+                  : 0}
+              <span className="text-xs font-bold text-slate-400 mr-1">
+                / {cookies.summary?.configured || 0} مضافة
+              </span>
             </p>
+            {cookies.summary && (cookies.summary.issuesCount > 0 || cookies.summary.verified > 0) && (
+              <p className="mt-1 text-[10px] font-bold">
+                {cookies.summary.expired + cookies.summary.revoked > 0 ? (
+                  <span className="text-rose-600 dark:text-rose-400">
+                    {cookies.summary.expired + cookies.summary.revoked} منتهية / مرفوضة
+                  </span>
+                ) : cookies.summary.issuesCount > 0 ? (
+                  <span className="text-amber-600 dark:text-amber-400">
+                    {cookies.summary.issuesCount} تحتاج مراجعة
+                  </span>
+                ) : (
+                  <span className="text-emerald-600 dark:text-emerald-400">
+                    {cookies.summary.verified} موثّقة بفحص فعلي
+                  </span>
+                )}
+              </p>
+            )}
           </div>
 
           <div className="p-4 rounded-2xl bg-white/85 dark:bg-slate-900/85 border border-slate-200 dark:border-slate-800">
@@ -761,35 +1020,311 @@ export default function AdminPage({ darkMode, setDarkMode }) {
 
         {/* TAB 2: COOKIES & SESSIONS */}
         {activeTab === 'cookies' && (
-          <section className="rounded-3xl bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 p-6 space-y-5">
-            <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
-              {[
-                ['facebook', 'فيسبوك'],
-                ['instagram', 'انستجرام'],
-                ['youtube', 'يوتيوب'],
-                ['tiktok', 'تيك توك'],
-                ['twitter', 'تويتر / X'],
-              ].map(([key, label]) => {
-                const ok = Boolean(cookies.sessions?.[key]);
-                const count = cookies.counts?.[key] || 0;
+          <section className="rounded-3xl bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 p-5 sm:p-6 space-y-5">
+            {/* Smart Header & Live Verification Action */}
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200/80 dark:border-slate-800">
+              <div>
+                <h2 className="text-sm sm:text-base font-black text-slate-900 dark:text-white flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-indigo-500" />
+                  إدارة الكوكيز وصحة الجلسات الذكية
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  يفحص تاريخ الانتهاء الفعلي لكل مفتاح ويتحقق مباشرة من قبول المنصة للجلسة (دون عرض قيم الكوكيز السرية).
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={checkingPlatform !== null || !cookies.active}
+                  onClick={() => handleCheckCookies('all')}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-extrabold text-white bg-gradient-to-l from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 disabled:opacity-50 shadow-md shadow-indigo-500/20 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${checkingPlatform === 'all' ? 'animate-spin' : ''}`} />
+                  {checkingPlatform === 'all' ? 'جارٍ فحص جميع الجلسات...' : 'فحص جميع الجلسات الآن'}
+                </button>
+              </div>
+            </div>
+
+            {/* Feedback Banner */}
+            {cookieFeedback && (
+              <div
+                className={`p-3.5 rounded-xl text-xs font-bold flex items-center gap-2 ${
+                  cookieFeedback.type === 'success'
+                    ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25'
+                    : cookieFeedback.type === 'warning'
+                      ? 'bg-amber-500/10 text-amber-800 dark:text-amber-300 border border-amber-500/30'
+                      : 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/25'
+                }`}
+              >
+                {cookieFeedback.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                )}
+                <span>{cookieFeedback.text}</span>
+              </div>
+            )}
+
+            {/* Global Attention Banner when any session is expired/revoked/warning */}
+            {cookies.summary && cookies.summary.issuesCount > 0 && (
+              <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-900 dark:text-amber-200 text-xs space-y-1.5">
+                <div className="flex items-center gap-2 font-black">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                  <span>
+                    تنبيه: هناك {cookies.summary.issuesCount} منصة تحتاج مراجعة أو تحديث كوكيز
+                  </span>
+                </div>
+                <ul className="list-disc pr-5 space-y-0.5 text-[11px] opacity-90">
+                  {['facebook', 'instagram', 'youtube', 'tiktok', 'twitter']
+                    .map((p) => cookies.platforms?.[p])
+                    .filter((d) => d && d.present && ['expired', 'revoked', 'incomplete', 'expiring_soon', 'warning'].includes(d.state))
+                    .map((d) => (
+                      <li key={d.platform}>
+                        <strong>{d.label}:</strong>{' '}
+                        {d.lastCheck && !d.lastCheck.ok
+                          ? d.lastCheck.message
+                          : d.warnings?.[0] || 'يرجى فحص الجلسة أو إعادة رفع كوكيز حديثة.'}
+                      </li>
+                    ))}
+                </ul>
+              </div>
+            )}
+
+            {/* Detailed Platform Cards */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
+              {['facebook', 'instagram', 'youtube', 'tiktok', 'twitter'].map((key) => {
+                const label = PLATFORM_LABELS[key];
+                const diag = cookies.platforms?.[key] || {
+                  platform: key,
+                  label,
+                  present: Boolean(cookies.counts?.[key]),
+                  count: cookies.counts?.[key] || 0,
+                  state: cookies.sessions?.[key] ? 'active' : 'missing',
+                  requiredKeys: [],
+                  warnings: [],
+                };
+                const st = getPlatformStateStyle(diag);
+                const StateIcon = st.Icon;
+                const isExpanded = expandedPlatform === key;
+                const isChecking = checkingPlatform === key || checkingPlatform === 'all';
+                const isDeleting = deletingPlatform === key;
+
                 return (
                   <div
                     key={key}
-                    className={`p-3 rounded-2xl text-xs font-bold border flex items-center gap-2 ${
-                      ok
-                        ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20'
-                        : count > 0
-                          ? 'bg-sky-500/10 text-sky-600 dark:text-sky-400 border-sky-500/20'
-                          : 'bg-slate-100/70 dark:bg-slate-800/60 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700/60'
+                    className={`rounded-2xl border p-4 transition-all space-y-3 ${st.card} ${
+                      !diag.present ? 'opacity-85' : ''
                     }`}
                   >
-                    {ok ? <CheckCircle2 className="w-4 h-4 shrink-0" /> : <Info className="w-4 h-4 shrink-0" />}
-                    <div className="min-w-0">
-                      <div className="truncate">{label}</div>
-                      <div className="text-[10px] opacity-80">
-                        {ok ? `جلسة نشطة (${count})` : count > 0 ? `بدون جلسة (${count})` : 'غير مضاف'}
+                    {/* Card Header */}
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="p-2 rounded-xl bg-white/80 dark:bg-slate-900/80 border border-slate-200/70 dark:border-slate-800 shrink-0">
+                          <StateIcon className={`w-4 h-4 ${st.iconColor}`} />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <h3 className="text-sm font-black text-slate-900 dark:text-white">{label}</h3>
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold border ${st.badge}`}>
+                              {st.label}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-1.5">
+                            <span>{diag.present ? `${diag.count} كوكيز محفوظ` : 'لا توجد كوكيز مضافة'}</span>
+                            {diag.lastCheck?.accountHint && (
+                              <span dir="ltr" className="font-mono font-bold text-indigo-600 dark:text-indigo-400">
+                                ({diag.lastCheck.accountHint})
+                              </span>
+                            )}
+                          </p>
+                        </div>
                       </div>
+
+                      {diag.present && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            disabled={checkingPlatform !== null}
+                            onClick={() => handleCheckCookies(key)}
+                            title="فحص صلاحية هذه المنصة الآن"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-indigo-500/50 disabled:opacity-50 cursor-pointer"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${isChecking ? 'animate-spin text-indigo-500' : ''}`} />
+                            فحص
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isDeleting}
+                            onClick={() => handleDeleteSinglePlatform(key)}
+                            title={`حذف كوكيز ${label} فقط`}
+                            className="p-1.5 rounded-lg bg-rose-500/10 text-rose-600 dark:text-rose-400 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
                     </div>
+
+                    {/* Metadata Details for Configured Platforms */}
+                    {diag.present && (
+                      <>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                          <div className="p-2.5 rounded-xl bg-white/70 dark:bg-slate-900/60 border border-slate-200/60 dark:border-slate-800/80">
+                            <div className="text-slate-400 font-bold">آخر رفع / تحديث</div>
+                            <div className="mt-0.5 font-extrabold text-slate-800 dark:text-slate-200">
+                              {formatDate(diag.uploadedAt)}
+                            </div>
+                          </div>
+
+                          <div className="p-2.5 rounded-xl bg-white/70 dark:bg-slate-900/60 border border-slate-200/60 dark:border-slate-800/80">
+                            <div className="text-slate-400 font-bold">أقرب انتهاء (مفتاح أساسي)</div>
+                            <div
+                              className={`mt-0.5 font-extrabold ${
+                                diag.earliestSecondsLeft !== null && diag.earliestSecondsLeft <= 0
+                                  ? 'text-rose-600 dark:text-rose-400'
+                                  : diag.earliestSecondsLeft !== null && diag.earliestSecondsLeft <= 7 * 86400
+                                    ? 'text-amber-600 dark:text-amber-400'
+                                    : 'text-slate-800 dark:text-slate-200'
+                              }`}
+                            >
+                              {diag.earliestExpiry
+                                ? `${formatRelativeExpiry(diag.earliestSecondsLeft)} (${formatShortDate(diag.earliestExpiry)})`
+                                : 'كوكيز جلسة (بدون تاريخ ثابت)'}
+                            </div>
+                            {diag.earliestExpiryKey && (
+                              <div dir="ltr" className="text-[10px] font-mono text-slate-400 text-right truncate">
+                                {diag.earliestExpiryKey}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Last Live Check Status */}
+                        <div
+                          className={`p-2.5 rounded-xl border text-[11px] leading-relaxed ${
+                            !diag.lastCheck
+                              ? 'bg-slate-100/70 dark:bg-slate-900/50 border-slate-200/70 dark:border-slate-800 text-slate-500 dark:text-slate-400'
+                              : diag.lastCheck.ok && diag.lastCheck.state === 'ok'
+                                ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-800 dark:text-emerald-300'
+                                : diag.lastCheck.state === 'warning' || diag.lastCheck.state === 'rate_limited'
+                                  ? 'bg-amber-500/10 border-amber-500/25 text-amber-800 dark:text-amber-300'
+                                  : 'bg-rose-500/10 border-rose-500/25 text-rose-700 dark:text-rose-300'
+                          }`}
+                        >
+                          {diag.lastCheck ? (
+                            <div className="space-y-0.5">
+                              <div className="flex flex-wrap items-center justify-between gap-1 font-extrabold">
+                                <span>
+                                  آخر فحص فعلي{' '}
+                                  <span className="font-normal opacity-80">
+                                    ({diag.lastCheck.source === 'auto_extract' ? 'رصد تلقائي أثناء الاستخراج' : 'فحص يدوي'})
+                                  </span>
+                                </span>
+                                <span className="text-[10px] opacity-80">{formatDate(diag.lastCheck.checkedAt)}</span>
+                              </div>
+                              <p className="font-bold opacity-95">{diag.lastCheck.message}</p>
+                            </div>
+                          ) : (
+                            <span>لم يتم تنفيذ فحص فعلي مباشر لهذه الجلسة بعد — اضغط زر «فحص» للتأكد من قبول المنصة لها.</span>
+                          )}
+                        </div>
+
+                        {/* Expiry Counter Pills + Expand Toggle */}
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-bold">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">
+                              صالح: {diag.validCount || 0}
+                            </span>
+                            {(diag.expiringSoonCount || 0) > 0 && (
+                              <span className="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                                ينتهي قريباً: {diag.expiringSoonCount}
+                              </span>
+                            )}
+                            {(diag.expiredCount || 0) > 0 && (
+                              <span className="px-2 py-0.5 rounded-md bg-rose-500/15 text-rose-700 dark:text-rose-300">
+                                منتهي: {diag.expiredCount}
+                              </span>
+                            )}
+                            {(diag.sessionCount || 0) > 0 && (
+                              <span className="px-2 py-0.5 rounded-md bg-sky-500/10 text-sky-700 dark:text-sky-300">
+                                جلسة: {diag.sessionCount}
+                              </span>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => setExpandedPlatform(isExpanded ? null : key)}
+                            className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                          >
+                            {isExpanded ? 'إخفاء المفاتيح' : 'تفاصيل المفاتيح'}
+                            {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                          </button>
+                        </div>
+
+                        {/* Platform-specific Warnings */}
+                        {diag.warnings?.length > 0 && (
+                          <div className="space-y-1 text-[11px] text-amber-800 dark:text-amber-300">
+                            {diag.warnings.map((w, idx) => (
+                              <div key={idx} className="flex items-start gap-1.5">
+                                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-500" />
+                                <span>{w}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {/* Expandable Key Names Table (Names & Expiry ONLY — never values!) */}
+                        {isExpanded && diag.requiredKeys?.length > 0 && (
+                          <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-950/80">
+                            <table className="w-full text-[11px]">
+                              <thead className="bg-slate-100/80 dark:bg-slate-900 text-slate-500 dark:text-slate-400">
+                                <tr>
+                                  <th className="py-2 px-2.5 text-right font-bold">اسم المفتاح</th>
+                                  <th className="py-2 px-2.5 text-center font-bold">الحالة</th>
+                                  <th className="py-2 px-2.5 text-left font-bold">الصلاحية</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/80">
+                                {diag.requiredKeys.map((rk) => {
+                                  const meta = KEY_STATUS_META[rk.status] || KEY_STATUS_META.missing;
+                                  return (
+                                    <tr key={rk.name}>
+                                      <td dir="ltr" className="py-1.5 px-2.5 font-mono text-right text-slate-800 dark:text-slate-200">
+                                        {rk.name}
+                                        {rk.isRequired && (
+                                          <span className="mr-1 text-[9px] font-sans px-1 py-0.5 rounded bg-indigo-500/10 text-indigo-600 dark:text-indigo-300">
+                                            أساسي
+                                          </span>
+                                        )}
+                                        {rk.isRotating && (
+                                          <span className="mr-1 text-[9px] font-sans px-1 py-0.5 rounded bg-violet-500/10 text-violet-600 dark:text-violet-300">
+                                            متجدد
+                                          </span>
+                                        )}
+                                      </td>
+                                      <td className="py-1.5 px-2.5 text-center">
+                                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${meta.cls}`}>
+                                          {meta.label}
+                                        </span>
+                                      </td>
+                                      <td className="py-1.5 px-2.5 text-left text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                                        {!rk.present
+                                          ? '—'
+                                          : rk.expiresAt
+                                            ? `${formatRelativeExpiry(rk.secondsLeft)}`
+                                            : 'جلسة'}
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </>
+                    )}
                   </div>
                 );
               })}
@@ -826,18 +1361,17 @@ export default function AdminPage({ darkMode, setDarkMode }) {
                   )}
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  يدعم ملفات Netscape (<code>.txt</code>) و <code>JSON</code> المجمّعة؛ يستخرج المنصات المدعومة فقط تلقائياً
-                  ويتجاهل باقي المواقع لحماية خصوصيتك.
+                  يدعم ملفات Netscape (<code>.txt</code>) و <code>JSON</code> المجمّعة؛ يدمج المنصات الموجودة بالملف فقط دون مسح باقي المنصات.
                 </p>
               </div>
             </label>
 
-            {/* Live Detected Platforms Preview */}
+            {/* Live Detected Platforms Preview (with Expiry & Missing Key Warnings!) */}
             {cookiePreview && (
               <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold">
                   <span className="text-slate-800 dark:text-slate-200">
-                    نتيجة الفحص التلقائي للملف:
+                    نتيجة الفحص المسبق للملف قبل الحفظ:
                   </span>
                   <span className="text-slate-500 dark:text-slate-400">
                     تم استخراج {cookiePreview.totalSupported} كوكيز مدعوم
@@ -845,31 +1379,40 @@ export default function AdminPage({ darkMode, setDarkMode }) {
                   </span>
                 </div>
                 {cookiePreview.totalSupported > 0 ? (
-                  <div className="flex flex-wrap gap-2">
-                    {Object.entries(cookiePreview.counts).map(([platform, cnt]) => {
-                      const labels = {
-                        facebook: 'فيسبوك',
-                        instagram: 'انستجرام',
-                        youtube: 'يوتيوب',
-                        tiktok: 'تيك توك',
-                        twitter: 'تويتر / X',
-                      };
-                      const hasSession = cookiePreview.sessions?.[platform];
-                      return (
-                        <span
-                          key={platform}
-                          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold border ${
-                            hasSession
-                              ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20'
-                              : 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/25'
-                          }`}
-                        >
-                          {hasSession ? '✓' : '!'} {labels[platform] || platform}: {cnt} كوكيز
-                          {hasSession ? ' (جلسة صالحة)' : ' (بدون تسجيل دخول)'}
-                        </span>
-                      );
-                    })}
-                  </div>
+                  <>
+                    <div className="flex flex-wrap gap-2">
+                      {Object.entries(cookiePreview.counts).map(([platform, cnt]) => {
+                        const hasSession = cookiePreview.sessions?.[platform];
+                        const expCnt = cookiePreview.expiredCounts?.[platform] || 0;
+                        return (
+                          <span
+                            key={platform}
+                            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold border ${
+                              hasSession && expCnt === 0
+                                ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20'
+                                : hasSession
+                                  ? 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/25'
+                                  : 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/25'
+                            }`}
+                          >
+                            {hasSession ? (expCnt > 0 ? '!' : '✓') : '×'} {PLATFORM_LABELS[platform] || platform}: {cnt} كوكيز
+                            {hasSession ? ' (جلسة موجودة)' : ' (ناقصة / منتهية)'}
+                            {expCnt > 0 ? ` • ${expCnt} منتهي` : ''}
+                          </span>
+                        );
+                      })}
+                    </div>
+                    {cookiePreview.warnings?.length > 0 && (
+                      <div className="pt-1 space-y-1 text-[11px] text-amber-700 dark:text-amber-300 font-bold">
+                        {cookiePreview.warnings.map((w, i) => (
+                          <div key={i} className="flex items-start gap-1.5">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-500" />
+                            <span>{w}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
                 ) : (
                   <p className="text-xs font-bold text-rose-600 dark:text-rose-400">
                     لم يتم العثور على أي كوكيز لمنصة مدعومة داخل هذا الملف.
@@ -897,24 +1440,16 @@ export default function AdminPage({ darkMode, setDarkMode }) {
               />
             </div>
 
-            {cookieFeedback && (
-              <div
-                className={`p-3.5 rounded-xl text-xs font-bold ${
-                  cookieFeedback.type === 'success'
-                    ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20'
-                    : 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20'
-                }`}
-              >
-                {cookieFeedback.text}
-              </div>
-            )}
-
             <div className="flex items-center justify-between gap-3">
               {cookies.active ? (
                 <button
                   type="button"
                   disabled={cookieSaving}
-                  onClick={() => handleSaveCookies(true)}
+                  onClick={() => {
+                    if (window.confirm('هل أنت متأكد من حذف كوكيز جميع المنصات بالكامل؟')) {
+                      handleSaveCookies(true);
+                    }
+                  }}
                   className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-bold text-rose-600 bg-rose-500/10 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer"
                 >
                   <Trash2 className="w-4 h-4" />
